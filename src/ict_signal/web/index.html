@@ -31,6 +31,9 @@
           <button class="nav-item" data-view="signals" type="button">
             <i data-lucide="radio-tower"></i><span>信号</span>
           </button>
+          <button class="nav-item" data-view="tg" type="button">
+            <i data-lucide="messages-square"></i><span>群消息</span>
+          </button>
           <button class="nav-item" data-view="logs" type="button">
             <i data-lucide="terminal-square"></i><span>日志</span>
           </button>
@@ -222,6 +225,40 @@
                 <tbody id="signalsBody"></tbody>
               </table>
               <div class="empty-state is-hidden" id="signalsEmpty"><i data-lucide="radio-tower"></i><strong>尚未产生 ICT 信号</strong></div>
+            </div>
+          </section>
+
+          <section class="view" id="view-tg" data-title="Telegram 群消息" data-label="群消息">
+            <div class="tg-status" id="tgStatusPanel">
+              <div class="tg-status-main">
+                <span class="status-dot" id="tgStatusDot"></span>
+                <div class="tg-status-copy">
+                  <strong id="tgStatusTitle">群监听未启用</strong>
+                  <span id="tgStatusMeta">在 .env 中配置 TG_LISTEN_* 后重启监控台</span>
+                </div>
+              </div>
+              <div class="tg-status-actions">
+                <span class="quiet-value" id="tgCounts">累计 0 · 今日 0</span>
+                <button class="command-button" id="tgRestart" type="button">
+                  <i data-lucide="rotate-cw"></i><span>重启监听</span>
+                </button>
+              </div>
+            </div>
+            <div class="view-toolbar">
+              <div class="search-field">
+                <i data-lucide="search"></i>
+                <input id="tgSearch" type="search" placeholder="搜索发送者或消息内容" autocomplete="off">
+              </div>
+              <span class="toolbar-count" id="tgCount">0 条消息</span>
+            </div>
+            <div class="tg-list" id="tgList" aria-live="polite"></div>
+            <div class="empty-state is-hidden" id="tgEmpty">
+              <i data-lucide="messages-square"></i><strong id="tgEmptyText">暂无群消息</strong>
+            </div>
+            <div class="tg-more is-hidden" id="tgMore">
+              <button class="command-button" id="tgLoadMore" type="button">
+                <i data-lucide="chevron-down"></i><span>加载更早</span>
+              </button>
             </div>
           </section>
 

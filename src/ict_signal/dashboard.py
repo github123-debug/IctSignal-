@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -9,6 +10,7 @@ import sys
 import threading
 import time
 from collections import Counter, deque
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -21,12 +23,15 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import Settings
+from .storage import SignalStore
 from .telegram import TelegramSender
+from .tg_listener import TelegramGroupListener, session_file
 
 
 UTC = timezone.utc
 BEIJING = timezone(timedelta(hours=8), name="Asia/Shanghai")
 WEB_DIR = Path(__file__).with_name("web")
+LOGGER = logging.getLogger(__name__)
 
 
 def _utc_iso(value: str | None) -> str | None:
@@ -147,6 +152,7 @@ class DashboardData:
             else workspace / settings.database_path
         )
         self.process = ProcessController(workspace)
+        self.listener: TelegramGroupListener | None = None
         self._market_cache: tuple[float, dict[str, dict[str, Any]]] = (0, {})
         self._market_lock = asyncio.Lock()
 
@@ -278,7 +284,84 @@ class DashboardData:
             "telegram_enabled": settings.telegram_enabled,
             "telegram_token_configured": bool(settings.tg_bot_token),
             "telegram_chat_configured": bool(settings.tg_chat_id),
+            "tg_listen_enabled": settings.tg_listen_enabled,
+            "tg_chat": settings.tg_listen_chat or "未指定",
+            "tg_api_configured": bool(settings.tg_api_id and settings.tg_api_hash),
+            "tg_session_configured": session_file(
+                settings, self.workspace
+            ).exists(),
+            "tg_backfill_limit": settings.tg_backfill_limit,
+            "tg_proxy_configured": bool(settings.tg_proxy),
         }
+
+    def tg_status(self) -> dict[str, Any]:
+        if self.listener is None:
+            return {
+                "enabled": self.settings.tg_listen_enabled,
+                "configured": False,
+                "session_present": False,
+                "state": "disabled"
+                if not self.settings.tg_listen_enabled
+                else "stopped",
+                "connected": False,
+                "authorized": False,
+                "running": False,
+                "chat": self.settings.tg_listen_chat,
+                "chat_id": None,
+                "chat_title": "",
+                "backfill_limit": self.settings.tg_backfill_limit,
+                "proxy_configured": bool(self.settings.tg_proxy),
+                "last_error": None,
+                "last_message_at": None,
+                "message_count": 0,
+                "today_count": 0,
+                "started_at": None,
+            }
+        return self.listener.status()
+
+    def tg_messages(
+        self,
+        limit: int = 200,
+        before_id: int | None = None,
+        chat_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        if not self.database.exists():
+            return []
+        with self._connect() as connection:
+            query = "SELECT * FROM tg_messages"
+            clauses: list[str] = []
+            params: list[object] = []
+            if chat_id is not None:
+                clauses.append("chat_id = ?")
+                params.append(chat_id)
+            if before_id is not None:
+                clauses.append("message_id < ?")
+                params.append(before_id)
+            if clauses:
+                query += " WHERE " + " AND ".join(clauses)
+            query += " ORDER BY message_id DESC LIMIT ?"
+            params.append(limit)
+            try:
+                rows = connection.execute(query, params).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        return [
+            {
+                "chat_id": row["chat_id"],
+                "message_id": row["message_id"],
+                "sender_id": row["sender_id"],
+                "sender_name": row["sender_name"],
+                "sender_username": row["sender_username"],
+                "sent_at": _ts_iso(row["sent_ts"]),
+                "text": row["text"],
+                "media_type": row["media_type"],
+                "media_name": row["media_name"],
+                "reply_to": row["reply_to_message_id"],
+                "edited_at": _ts_iso(row["edited_ts"]),
+                "is_outgoing": bool(row["is_outgoing"]),
+            }
+            for row in rows
+        ]
 
     async def send_telegram_test(self) -> dict[str, Any]:
         settings = self.settings
@@ -358,7 +441,33 @@ def _number(value: Any) -> float | None:
 def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
     root = (workspace or Path.cwd()).resolve()
     data = DashboardData(settings, root)
-    app = FastAPI(title="ICT Signal Monitor", docs_url=None, redoc_url=None)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        logging.getLogger("telethon").setLevel(logging.WARNING)
+        store = SignalStore(data.database)
+        listener = TelegramGroupListener(settings, store, root)
+        data.listener = listener
+        if settings.tg_listen_enabled:
+            try:
+                await listener.start()
+            except Exception:  # noqa: BLE001 - never block dashboard startup
+                LOGGER.exception("Failed to start the Telegram group listener")
+        try:
+            yield
+        finally:
+            try:
+                await listener.stop()
+            except Exception:  # noqa: BLE001
+                LOGGER.debug("Telegram listener shutdown failed", exc_info=True)
+            store.close()
+
+    app = FastAPI(
+        title="ICT Signal Monitor",
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
     app.state.dashboard = data
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
@@ -368,7 +477,9 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
 
     @app.get("/api/overview")
     async def overview() -> dict[str, Any]:
-        return await asyncio.to_thread(data.overview)
+        result = await asyncio.to_thread(data.overview)
+        result["tg"] = data.tg_status()
+        return result
 
     @app.get("/api/states")
     async def states() -> list[dict[str, Any]]:
@@ -389,6 +500,27 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
     @app.get("/api/market")
     async def market() -> dict[str, dict[str, Any]]:
         return await data.market()
+
+    @app.get("/api/tg/status")
+    async def tg_status() -> dict[str, Any]:
+        return data.tg_status()
+
+    @app.get("/api/tg/messages")
+    async def tg_messages(
+        limit: int = Query(200, ge=1, le=500),
+        before_id: int | None = Query(None),
+    ) -> list[dict[str, Any]]:
+        chat_id = data.tg_status().get("chat_id")
+        return await asyncio.to_thread(data.tg_messages, limit, before_id, chat_id)
+
+    @app.post("/api/tg/listener/{action}")
+    async def tg_listener_action(action: str) -> dict[str, Any]:
+        if action not in {"start", "stop", "restart"}:
+            raise HTTPException(status_code=404, detail="Unknown listener action")
+        if data.listener is None:
+            raise HTTPException(status_code=503, detail="监听器尚未初始化")
+        method = getattr(data.listener, action)
+        return await method()
 
     @app.post("/api/telegram/test")
     async def telegram_test() -> dict[str, Any]:

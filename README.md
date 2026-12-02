@@ -86,7 +86,69 @@ ict-signal live
 ict-signal dashboard --host 127.0.0.1 --port 8000
 ```
 
-浏览器打开 `http://127.0.0.1:8000`。监控台提供扫描状态、合约状态机、信号历史、运行日志、安全配置视图，以及扫描器启动、停止和重启控制。默认只监听本机地址，不会向局域网或公网暴露 Telegram 配置。
+当前这台机器的全局 Python 与中文路径的 editable 安装不兼容，请改用项目 `.venv` 启动（依赖在全局 site-packages，源码通过 `PYTHONPATH` 引入）：
+
+```powershell
+$env:PYTHONPATH = "D:\python3_12\Lib\site-packages;src"
+.\.venv\Scripts\python.exe -m ict_signal dashboard --host 127.0.0.1 --port 8000
+```
+
+浏览器打开 `http://127.0.0.1:8000`。监控台提供扫描状态、合约状态机、信号历史、群消息、运行日志、安全配置视图，以及扫描器启动、停止和重启控制。默认只监听本机地址，不会向局域网或公网暴露 Telegram 配置。
+
+## 监听 Telegram 群消息
+
+「群消息」页用你自己的 Telegram 账号（MTProto / Telethon）实时接收一个指定群组的新消息，写入本地 SQLite 作为历史，与发信号的 Bot 通道相互独立。
+
+### 1. 申请 api_id / api_hash
+
+打开 <https://my.telegram.org> → API development tools，创建一个应用，得到 `api_id` 和 `api_hash`。
+
+### 2. 填写 `.env`
+
+```dotenv
+TG_LISTEN_ENABLED=false
+TG_API_ID=123456
+TG_API_HASH=0123456789abcdef0123456789abcdef
+# @公开群用户名，或 tg-chats 列出的数字群 ID（如 -1001234567890）
+TG_LISTEN_CHAT=@yourgroup
+# 首次连上回填最近多少条，0 表示只收上线后的消息
+TG_BACKFILL_LIMIT=200
+# 不能直连 Telegram 的网络填写代理
+TG_PROXY=http://127.0.0.1:7890
+```
+
+### 3. 登录（只需一次）
+
+在项目目录执行（需要输入手机号、验证码，可能还有两步验证密码）：
+
+```powershell
+$env:PYTHONPATH = "D:\python3_12\Lib\site-packages;src"
+.\.venv\Scripts\python.exe -m ict_signal tg-login
+```
+
+也可以直接双击项目根目录的 `login-telegram.cmd`（已封装同样的命令）。
+
+登录态保存在 `data/tg_listener.session`。该文件等同于账号登录权限，**不要提交、不要外发**；`data/` 已被 `.gitignore` 忽略。
+
+### 4. 查群 ID（可选）
+
+```powershell
+.\.venv\Scripts\python.exe -m ict_signal tg-chats
+```
+
+输出每个群/频道的 ID、类型、标题和 `@用户名`，把 ID 或用户名填入 `TG_LISTEN_CHAT`。
+
+### 5. 启用
+
+把 `TG_LISTEN_ENABLED=true` 后重启监控台，打开「群消息」页即可。页面每 3 秒刷新，支持搜索和加载更早的消息，包含连接状态、群名、累计/今日条数。
+
+### 行为与限制
+
+- 账号必须已加入目标群；私密群请用 `tg-chats` 得到的数字 ID。
+- 只接收监听运行期间的消息；监控台停机期间的消息由 Telegram catch-up 与回填补齐，受 `TG_BACKFILL_LIMIT` 限制。
+- 图片、视频、文件只记录类型和文件名，不下载内容；编辑会覆盖原记录，删除不同步。
+- 一个登录会话同一时间只能被一个进程使用；重新登录前先在页面点「停止监听」。
+- 修改 `.env` 后需要重启监控台才生效。
 
 查看最近持久化的信号：
 

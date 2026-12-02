@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -16,6 +17,13 @@ def _bool(name: str, default: bool) -> bool:
 
 def _int(name: str, default: int) -> int:
     return int(os.getenv(name, str(default)))
+
+
+def _optional_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return int(raw.strip())
 
 
 def _float(name: str, default: float) -> float:
@@ -49,6 +57,13 @@ class Settings:
     telegram_enabled: bool = False
     tg_bot_token: str = ""
     tg_chat_id: str = ""
+    tg_listen_enabled: bool = False
+    tg_api_id: int = 0
+    tg_api_hash: str = ""
+    tg_listen_chat: str = ""
+    tg_backfill_limit: int = 200
+    tg_session_path: Path = Path("data/tg_listener.session")
+    tg_proxy: str = ""
     log_level: str = "INFO"
 
     @classmethod
@@ -89,6 +104,15 @@ class Settings:
             telegram_enabled=_bool("TELEGRAM_ENABLED", False),
             tg_bot_token=os.getenv("TG_BOT_TOKEN", "").strip(),
             tg_chat_id=os.getenv("TG_CHAT_ID", "").strip(),
+            tg_listen_enabled=_bool("TG_LISTEN_ENABLED", False),
+            tg_api_id=_optional_int("TG_API_ID", 0),
+            tg_api_hash=os.getenv("TG_API_HASH", "").strip(),
+            tg_listen_chat=os.getenv("TG_LISTEN_CHAT", "").strip(),
+            tg_backfill_limit=_optional_int("TG_BACKFILL_LIMIT", 200),
+            tg_session_path=Path(
+                os.getenv("TG_SESSION_PATH", "data/tg_listener.session")
+            ),
+            tg_proxy=os.getenv("TG_PROXY", "").strip(),
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
         )
         settings.validate()
@@ -122,5 +146,21 @@ class Settings:
         if self.telegram_enabled and not (self.tg_bot_token and self.tg_chat_id):
             raise ValueError(
                 "TELEGRAM_ENABLED=true requires TG_BOT_TOKEN and TG_CHAT_ID"
+            )
+        if self.tg_api_id < 0:
+            raise ValueError("TG_API_ID must be a positive integer")
+        if not 0 <= self.tg_backfill_limit <= 500:
+            raise ValueError("TG_BACKFILL_LIMIT must be between 0 and 500")
+        if self.tg_proxy:
+            scheme = urlparse(self.tg_proxy).scheme.lower()
+            if scheme not in {"http", "socks5", "socks4"}:
+                raise ValueError(
+                    "TG_PROXY must use the http, socks5 or socks4 scheme"
+                )
+        if self.tg_listen_enabled and not (
+            self.tg_api_id and self.tg_api_hash and self.tg_listen_chat
+        ):
+            raise ValueError(
+                "TG_LISTEN_ENABLED=true requires TG_API_ID, TG_API_HASH and TG_LISTEN_CHAT"
             )
 

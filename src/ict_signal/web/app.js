@@ -5,6 +5,10 @@ const appState = {
   market: {},
   config: {},
   logs: [],
+  tgStatus: null,
+  tgMessages: [],
+  tgHasMore: false,
+  tgTimer: null,
   contractFilter: "ALL",
   directionFilter: "ALL",
   logFilter: "ALL",
@@ -40,6 +44,12 @@ const configLabels = {
   telegram_enabled: "Telegram 开关",
   telegram_token_configured: "Bot Token",
   telegram_chat_configured: "目标 Chat",
+  tg_listen_enabled: "群监听开关",
+  tg_chat: "监听群组",
+  tg_api_configured: "TG API 凭据",
+  tg_session_configured: "TG 登录会话",
+  tg_backfill_limit: "回填条数",
+  tg_proxy_configured: "TG 代理",
 };
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -320,10 +330,10 @@ function renderLogs() {
 }
 
 function configValue(key, value) {
-  if (["telegram_token_configured", "telegram_chat_configured"].includes(key)) {
+  if (["telegram_token_configured", "telegram_chat_configured", "tg_api_configured", "tg_session_configured", "tg_proxy_configured"].includes(key)) {
     return { text: value ? "已配置" : "未配置", className: value ? "is-ok" : "is-warn" };
   }
-  if (key === "telegram_enabled" || key === "mitigation_use_close") {
+  if (["telegram_enabled", "mitigation_use_close", "tg_listen_enabled"].includes(key)) {
     return { text: value ? "开启" : "关闭", className: value ? "is-ok" : "is-warn" };
   }
   if (key === "universe") return { text: Array.isArray(value) ? value.join(", ") : "自动选择", className: "" };
@@ -332,6 +342,7 @@ function configValue(key, value) {
   if (["fvg_max_age_hours"].includes(key)) return { text: `${value} 小时`, className: "" };
   if (["bos_timeout_bars_15m", "entry_timeout_bars_15m", "cooldown_bars_15m"].includes(key)) return { text: `${value} 根 15M`, className: "" };
   if (key === "liquidity_tolerance_pct") return { text: `${(Number(value) * 100).toFixed(3)}%`, className: "" };
+  if (key === "tg_backfill_limit") return { text: `${value} 条`, className: "" };
   return { text: String(value ?? "--"), className: "" };
 }
 
@@ -340,6 +351,155 @@ function renderConfig() {
     const display = configValue(key, value);
     return `<div class="config-item"><span class="config-key">${escapeHTML(configLabels[key] || key)}</span><strong class="config-value ${display.className}">${escapeHTML(display.text)}</strong></div>`;
   }).join("");
+}
+
+const tgStateLabels = {
+  disabled: "未启用",
+  unconfigured: "配置不完整",
+  no_session: "未登录",
+  connecting: "连接中",
+  connected: "监听中",
+  unauthorized: "会话失效",
+  error: "连接失败",
+  stopped: "已停止",
+};
+
+function formatTgTime(value) {
+  if (!value) return "--";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "--";
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(date);
+}
+
+function renderTgStatus() {
+  const status = appState.tgStatus;
+  if (!status) return;
+  const dot = $("#tgStatusDot");
+  dot.classList.toggle("is-online", Boolean(status.connected));
+  dot.classList.toggle("is-offline", !status.connected);
+  const stateLabel = tgStateLabels[status.state] || status.state || "--";
+  const target = status.chat_title || status.chat || "未指定群组";
+  $("#tgStatusTitle").textContent = status.enabled
+    ? `${target} · ${stateLabel}`
+    : "群监听未启用";
+  const bits = [];
+  if (status.chat_id) bits.push(`ID ${status.chat_id}`);
+  if (!status.enabled) bits.push("在 .env 设置 TG_LISTEN_ENABLED=true 并重启监控台");
+  else if (!status.configured) bits.push("缺少 TG_API_ID / TG_API_HASH / TG_LISTEN_CHAT");
+  else if (!status.session_present) bits.push("请先在终端运行 ict-signal tg-login");
+  if (status.proxy_configured) bits.push("已启用代理");
+  if (status.last_message_at) bits.push(`最近 ${formatTime(status.last_message_at)}`);
+  if (status.last_error) bits.push(status.last_error);
+  $("#tgStatusMeta").textContent = bits.join(" · ") || "--";
+  $("#tgCounts").textContent = `累计 ${status.message_count} · 今日 ${status.today_count}`;
+  $("#tgRestart").disabled = !status.enabled || !status.configured;
+}
+
+function tgMessageCard(message) {
+  const media = message.media_type
+    ? `<span class="tg-media-badge">${escapeHTML(String(message.media_type).toUpperCase())}${message.media_name ? ` · ${escapeHTML(message.media_name)}` : ""}</span>`
+    : "";
+  const reply = message.reply_to
+    ? `<span class="tg-reply">回复 #${escapeHTML(message.reply_to)}</span>`
+    : "";
+  const text = message.text
+    ? `<p class="tg-text">${escapeHTML(message.text)}</p>`
+    : `<p class="tg-text tg-text-muted">（无文本内容）</p>`;
+  return `<article class="tg-message${message.is_outgoing ? " is-outgoing" : ""}">
+    <div class="tg-message-meta">
+      <strong>${escapeHTML(message.sender_name || "匿名")}</strong>
+      ${message.sender_username ? `<span class="tg-username">@${escapeHTML(message.sender_username)}</span>` : ""}
+      <time>${escapeHTML(formatTgTime(message.sent_at))}</time>
+      ${reply}
+    </div>
+    ${media}
+    ${text}
+  </article>`;
+}
+
+function renderTgMessages() {
+  const query = $("#tgSearch").value.trim().toLowerCase();
+  const items = appState.tgMessages.filter((message) => {
+    if (!query) return true;
+    const haystack = `${message.sender_name || ""} ${message.sender_username || ""} ${message.text || ""}`;
+    return haystack.toLowerCase().includes(query);
+  });
+  $("#tgList").innerHTML = items.map(tgMessageCard).join("");
+  $("#tgCount").textContent = `${items.length} 条消息`;
+  $("#tgList").classList.toggle("is-hidden", items.length === 0);
+  $("#tgEmpty").classList.toggle("is-hidden", items.length !== 0);
+  $("#tgEmptyText").textContent = appState.tgMessages.length
+    ? "没有匹配的消息"
+    : "暂无群消息";
+  $("#tgMore").classList.toggle("is-hidden", !appState.tgHasMore || Boolean(query));
+}
+
+async function loadTg({ older = false } = {}) {
+  const pageSize = 200;
+  try {
+    const status = await api("/api/tg/status");
+    appState.tgStatus = status;
+    renderTgStatus();
+    const last = appState.tgMessages[appState.tgMessages.length - 1];
+    const suffix = older && last ? `&before_id=${last.message_id}` : "";
+    const messages = await api(`/api/tg/messages?limit=${pageSize}${suffix}`);
+    const known = new Set(
+      appState.tgMessages.map((message) => `${message.chat_id}:${message.message_id}`),
+    );
+    messages.forEach((message) => {
+      const key = `${message.chat_id}:${message.message_id}`;
+      if (!known.has(key)) {
+        known.add(key);
+        appState.tgMessages.push(message);
+      }
+    });
+    appState.tgMessages.sort((a, b) => b.message_id - a.message_id);
+    appState.tgHasMore = messages.length === pageSize;
+    renderTgMessages();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+function startTgPolling() {
+  stopTgPolling();
+  appState.tgTimer = setInterval(() => {
+    const view = $("#view-tg");
+    if (!document.hidden && view && view.classList.contains("is-active")) {
+      loadTg();
+    }
+  }, 3000);
+}
+
+function stopTgPolling() {
+  if (appState.tgTimer) {
+    clearInterval(appState.tgTimer);
+    appState.tgTimer = null;
+  }
+}
+
+async function restartTgListener() {
+  const button = $("#tgRestart");
+  button.disabled = true;
+  try {
+    const status = await api("/api/tg/listener/restart", { method: "POST" });
+    appState.tgStatus = status;
+    renderTgStatus();
+    toast("群监听已重启");
+    await loadTg();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function bindStateRows(root) {
@@ -412,11 +572,13 @@ async function refreshAll(showFeedback = false) {
       api("/api/market"), api("/api/config"), api("/api/logs?lines=300"),
     ]);
     Object.assign(appState, { overview, states, signals, market, config, logs: logs.lines || [] });
+    appState.tgStatus = overview.tg || appState.tgStatus;
     renderOverview();
     renderContracts();
     renderSignals();
     renderLogs();
     renderConfig();
+    renderTgStatus();
     if (showFeedback) toast("数据已刷新");
   } catch (error) {
     toast(error.message, true);
@@ -437,6 +599,12 @@ function switchView(name, updateHash = true) {
   $("#breadcrumbLabel").textContent = view.dataset.label;
   if (updateHash) history.replaceState(null, "", `#${name}`);
   if (name === "logs") loadLogs();
+  if (name === "tg") {
+    loadTg();
+    startTgPolling();
+  } else {
+    stopTgPolling();
+  }
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
@@ -494,6 +662,9 @@ function initEvents() {
   $("#stopScanner").addEventListener("click", () => scannerAction("stop"));
   $("#restartScanner").addEventListener("click", () => scannerAction("restart"));
   $("#testTelegram").addEventListener("click", testTelegram);
+  $("#tgSearch").addEventListener("input", renderTgMessages);
+  $("#tgRestart").addEventListener("click", restartTgListener);
+  $("#tgLoadMore").addEventListener("click", () => loadTg({ older: true }));
   bindSegmented("#stateFilters", "contractFilter", renderContracts);
   bindSegmented("#directionFilters", "directionFilter", renderSignals);
   bindSegmented("#logFilters", "logFilter", renderLogs);
