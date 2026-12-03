@@ -190,12 +190,17 @@ class TelegramGroupListener:
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._lock = asyncio.Lock()
+        self._message_handler: Callable[[dict[str, Any]], Any] | None = None
+        self._handler_tasks: set[asyncio.Task] = set()
         self._state = STATE_DISABLED if not settings.tg_listen_enabled else STATE_STOPPED
         self._authorized = False
         self._last_error: str | None = None
         self._chat_id: int | None = None
         self._chat_title = ""
         self._started_at: datetime | None = None
+
+    def set_message_handler(self, handler: Callable[[dict[str, Any]], Any]) -> None:
+        self._message_handler = handler
 
     # ------------------------------------------------------------------ paths
     def session_path(self) -> Path:
@@ -292,6 +297,11 @@ class TelegramGroupListener:
                     await asyncio.wait_for(asyncio.shield(task), timeout=5)
                 except (asyncio.TimeoutError, asyncio.CancelledError):
                     task.cancel()
+            pending = list(self._handler_tasks)
+            for handler_task in pending:
+                handler_task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             self._client = None
             self._authorized = False
             self._state = STATE_STOPPED
@@ -480,9 +490,24 @@ class TelegramGroupListener:
                 sender = await event.get_sender()
             except Exception:
                 sender = getattr(event.message, "sender", None)
-            self._store_message(event.message, event.chat_id, sender)
+            data = normalize_message(event.message, event.chat_id, sender)
+            if data is None:
+                return
+            stored = self.store.insert_tg_message(data)
+            from .trade_records import record_channel_signal
+            record_channel_signal(self.store, self.settings.trading_env, data)
+            if stored and self._message_handler is not None and self._state == STATE_CONNECTED:
+                task = asyncio.create_task(self._run_handler(data), name="tg-message-agent")
+                self._handler_tasks.add(task)
+                task.add_done_callback(self._handler_tasks.discard)
         except Exception:  # noqa: BLE001 - never kill the update loop
             LOGGER.exception("Failed to store Telegram group message")
+
+    async def _run_handler(self, message: dict[str, Any]) -> None:
+        try:
+            await self._message_handler(message)  # type: ignore[misc]
+        except Exception:  # noqa: BLE001
+            LOGGER.exception("Telegram message handler failed")
 
     async def _on_edit_message(self, event: Any) -> None:
         try:
@@ -505,4 +530,7 @@ class TelegramGroupListener:
         data = normalize_message(message, chat_id, sender)
         if data is None:
             return False
-        return self.store.insert_tg_message(data)
+        stored = self.store.insert_tg_message(data)
+        from .trade_records import record_channel_signal
+        record_channel_signal(self.store, self.settings.trading_env, data)
+        return stored

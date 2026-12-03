@@ -1,0 +1,101 @@
+"""Signal journaling is independent of permission to submit exchange orders."""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+from typing import Any
+
+_NUM = r"\d+(?:\.\d+)?"
+
+
+def extract_signal_preview(text: str) -> dict[str, Any] | None:
+    """Recognize explicit channel templates for display ONLY, never for execution."""
+    symbol = re.search(r"#([A-Za-z0-9]+)\b", text) or re.search(
+        r"(?:交易币种|交易幣種)\s*[:：]\s*([A-Za-z0-9]+)", text)
+    entry = re.search(r"(?:入场位|入場位|进场点位|進場點位)\s*[:：]\s*(" + _NUM +
+                      r")(?:\s*[-–—~～至]\s*(" + _NUM + r"))?", text)
+    stop = re.search(r"(?:止损位|止損位)\s*[:：]\s*(" + _NUM + r")", text)
+    targets = re.search(r"(?:目标位|目標位|止盈位)\s*[:：]\s*([^\n]+)", text)
+    if not symbol or not entry or not stop or not targets:
+        return None
+    # Conflicting directions are a review record, not a guessed side.
+    long_side = bool(re.search(r"(?:多单|多單|做多|#\w+\s*多)", text))
+    short_side = bool(re.search(r"(?:空单|空單|沽空|做空|#\w+\s*空)", text))
+    direction = 'long' if long_side and not short_side else 'short' if short_side and not long_side else ''
+    if not long_side and not short_side:
+        return None
+    prices = [float(entry[1]), float(entry[2] or entry[1])]
+    tp = [float(value) for value in re.findall(_NUM, targets[1])]
+    leverage = re.search(r"(" + _NUM + r")\s*[xX倍]", text)
+    percent_line = re.search(r"(?:杠杆\+仓位|槓桿\+倉位|仓位占比|倉位佔比|仓位|倉位)\s*[:：]\s*([^\n]+)", text)
+    pct = re.search(r"(" + _NUM + r")(?:\s*[-–~～]\s*(" + _NUM + r"))?\s*%", percent_line[1]) if percent_line else None
+    code = re.search(r"(?:⭐️?|编号[:：]?|編號[:：]?)\s*([A-Za-z0-9]+-\d+)", text)
+    contract = symbol[1].upper()
+    if not contract.endswith('_USDT'):
+        contract = contract[:-4] + '_USDT' if contract.endswith('USDT') else contract + '_USDT'
+    return {
+        'signal_code': code[1] if code else None,
+        'contract': contract, 'direction': direction, 'action': 'open',
+        'order_type': 'limit' if entry[2] or re.search(r'限[价價]|挂[单單]', text) else None,
+        'entry_min': min(prices), 'entry_max': max(prices),
+        'price': prices[0] if prices[0] == prices[1] else None,
+        'sl': float(stop[1]), 'take_profits': tp,
+        'leverage': int(float(leverage[1])) if leverage and float(leverage[1]).is_integer() else None,
+        'position_pct': min(float(pct[1]), float(pct[2] or pct[1])) if pct else None,
+        'position_pct_max': max(float(pct[1]), float(pct[2] or pct[1])) if pct else None,
+        'requires_review': True,
+    }
+
+
+def record_channel_signal(store: Any, env: str, message: dict) -> bool:
+    preview = extract_signal_preview(str(message.get('text') or ''))
+    if preview is None:
+        return False
+    store.save_channel_trade_record(env, message, preview, recognition_status='pending_model',
+        execution_status='not_submitted', reason='模板预览，尚未经 Agent 确认；未提交交易所')
+    return True
+
+
+def _json(value: Any, default: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (ValueError, TypeError):
+            return default
+    return value if value is not None else default
+
+
+def trade_record_view(row: dict, decision: dict | None, managed: dict | None) -> dict:
+    """Keep signal recognition, submission and actual fills as separate facts."""
+    payload = _json(row.get('payload'), {})
+    result = _json(decision.get('result'), {}) if decision else {}
+    intent = _json(decision.get('intent'), {}) if decision else {}
+    if isinstance(intent, dict):
+        payload.update({key: value for key, value in intent.items() if value is not None})
+    sent = row.get('sent_ts')
+    view = {**payload, 'id': row['id'], 'env': row['env'], 'chat_id': row['chat_id'],
+            'message_id': row['message_id'], 'raw_text': row['raw_text'],
+            'sent_at': datetime.fromtimestamp(sent / 1000, timezone.utc).isoformat().replace('+00:00', 'Z') if sent else None,
+            'recognition_status': row['recognition_status'], 'execution_status': row['execution_status'],
+            'fill_status': 'not_submitted', 'requested_size': None, 'filled_size': None,
+            'entry_order_id': None, 'reason': row.get('reason') or ''}
+    if decision:
+        status = decision['status']
+        view['recognition_status'] = 'error' if status == 'error' and not intent else 'review' if status == 'review' else 'identified' if intent else 'processing'
+        view['execution_status'] = {'identified': 'not_submitted', 'ignored': 'not_submitted', 'processing': 'not_submitted'}.get(status, status)
+        view['reason'] = result.get('reason') or result.get('error') or view['reason']
+    if managed:
+        view['execution_status'] = managed.get('status', view['execution_status'])
+        view['entry_order_id'] = managed.get('entry_order_id')
+        view['requested_size'] = managed.get('requested_size')
+        view['filled_size'] = managed.get('entry_filled_size', managed.get('filled_size'))
+        view['reason'] = managed.get('error') or view['reason']
+        requested, filled = view['requested_size'] or 0, view['filled_size'] or 0
+        if view['entry_order_id']:
+            view['fill_status'] = 'filled' if requested > 0 and filled >= requested else 'partial' if filled > 0 else 'unfilled'
+        if managed.get('status') == 'unknown' or (managed.get('status') == 'closed' and 'entry_filled_size' not in managed):
+            view['fill_status'] = 'unknown'
+    elif result.get('status') == 'unknown':
+        view['fill_status'] = 'unknown'
+    return view

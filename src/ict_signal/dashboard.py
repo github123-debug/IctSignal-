@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 import psutil
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -26,6 +26,10 @@ from .config import Settings
 from .storage import SignalStore
 from .telegram import TelegramSender
 from .tg_listener import TelegramGroupListener, session_file
+from .trading import GateFuturesClient, TradingError, contract_name, symbol_name
+from .managed_execution import ManagedTradeExecutor
+from .llm import LLMClient
+from .autotrade import MessageTrader
 
 
 UTC = timezone.utc
@@ -153,6 +157,9 @@ class DashboardData:
         )
         self.process = ProcessController(workspace)
         self.listener: TelegramGroupListener | None = None
+        self.store: SignalStore | None = None
+        self.trade_client: GateFuturesClient | None = None
+        self.trader: MessageTrader | None = None
         self._market_cache: tuple[float, dict[str, dict[str, Any]]] = (0, {})
         self._market_lock = asyncio.Lock()
 
@@ -292,7 +299,52 @@ class DashboardData:
             ).exists(),
             "tg_backfill_limit": settings.tg_backfill_limit,
             "tg_proxy_configured": bool(settings.tg_proxy),
+            "trading_enabled": settings.trading_enabled,
+            "trading_env": settings.trading_env,
+            "trading_api_configured": bool(settings.trading_api_key and settings.trading_api_secret),
+            "llm_configured": settings.llm_configured,
+            "auto_trade_enabled": settings.auto_trade_enabled,
+            "auto_trade_real_enabled": settings.auto_trade_real_enabled,
+            "auto_trade_size_mode": settings.auto_trade_size_mode,
+            "auto_trade_max_leverage": settings.auto_trade_max_leverage,
         }
+
+    def trade_status(self) -> dict[str, Any]:
+        settings = self.settings
+        return {
+            "enabled": settings.trading_enabled,
+            "env": settings.trading_env,
+            "base_url": settings.trading_base_url,
+            "key_configured": bool(settings.trading_api_key and settings.trading_api_secret),
+            "auto_trade_enabled": settings.auto_trade_enabled,
+            "auto_trade_real_enabled": settings.auto_trade_real_enabled,
+            "llm_configured": settings.llm_configured,
+            "llm_model": settings.llm_model or "",
+            "auto_trade": {
+                "size": settings.auto_trade_size,
+                "leverage": settings.auto_trade_leverage,
+                "tp_pct": settings.auto_trade_tp_pct,
+                "sl_pct": settings.auto_trade_sl_pct,
+                "max_positions": settings.auto_trade_max_positions,
+            },
+        }
+
+    def trade_auto(self) -> dict[str, Any]:
+        settings = self.settings
+        rows = self.store.managed_trades(settings.trading_env) if self.store else []
+        return {
+            "enabled": settings.auto_trade_enabled,
+            "trading_env": settings.trading_env,
+            "llm_configured": settings.llm_configured,
+            "trader": self.trader.status() if self.trader else None,
+            "open_trades": [row for row in rows if row["status"] != "closed"],
+            "decisions": self.store.recent_agent_decisions(settings.trading_env) if self.store else [],
+        }
+
+    def trade_log(self, limit: int = 100) -> list[dict[str, Any]]:
+        if self.store is None:
+            return []
+        return [dict(row) for row in self.store.recent_trade_log(limit)]
 
     def tg_status(self) -> dict[str, Any]:
         if self.listener is None:
@@ -446,8 +498,29 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
     async def lifespan(_app: FastAPI):
         logging.getLogger("telethon").setLevel(logging.WARNING)
         store = SignalStore(data.database)
+        data.store = store
         listener = TelegramGroupListener(settings, store, root)
         data.listener = listener
+        llm_client: LLMClient | None = None
+        if settings.trading_enabled:
+            data.trade_client = GateFuturesClient(
+                settings.trading_base_url,
+                settings.trading_api_key,
+                settings.trading_api_secret,
+            )
+        if settings.llm_configured:
+            llm_client = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_model)
+            executor = ManagedTradeExecutor(settings, store, data.trade_client) if data.trade_client else None
+            data.trader = MessageTrader(settings, store, llm_client, executor,
+                                        recognize_only=not settings.auto_trade_enabled or not settings.trading_enabled)
+            listener.set_message_handler(data.trader.handle)
+            await data.trader.start()
+        # Existing messages are journaled for display only, never replayed into execution.
+        from .trade_records import record_channel_signal
+        configured_chat = settings.tg_listen_chat.strip()
+        chat_id = int(configured_chat) if configured_chat.lstrip('-').isdigit() else None
+        for saved_message in store.tg_messages(limit=500, chat_id=chat_id):
+            record_channel_signal(store, settings.trading_env, dict(saved_message))
         if settings.tg_listen_enabled:
             try:
                 await listener.start()
@@ -460,6 +533,18 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
                 await listener.stop()
             except Exception:  # noqa: BLE001
                 LOGGER.debug("Telegram listener shutdown failed", exc_info=True)
+            if data.trader is not None:
+                await data.trader.stop()
+            if llm_client is not None:
+                try:
+                    await llm_client.close()
+                except Exception:  # noqa: BLE001
+                    LOGGER.debug("LLM client shutdown failed", exc_info=True)
+            if data.trade_client is not None:
+                try:
+                    await data.trade_client.close()
+                except Exception:  # noqa: BLE001
+                    LOGGER.debug("Trading client shutdown failed", exc_info=True)
             store.close()
 
     app = FastAPI(
@@ -521,6 +606,218 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=503, detail="监听器尚未初始化")
         method = getattr(data.listener, action)
         return await method()
+
+    # ------------------------------------------------------------- trading
+    def _require_trade_client() -> GateFuturesClient:
+        if data.trade_client is None:
+            raise HTTPException(status_code=503, detail="交易未启用或未配置 API Key")
+        return data.trade_client
+
+    async def _require_real_trade_confirmation(request: Request) -> None:
+        if settings.auto_trade_enabled:
+            raise HTTPException(status_code=409, detail="Agent 自动交易开启时禁止手动写操作，请先停用自动交易并核对受管仓位")
+        if settings.trading_env != "real":
+            return
+        client_host = request.client.host if request.client else ""
+        if client_host not in {"127.0.0.1", "::1", "testclient"}:
+            raise HTTPException(status_code=403, detail="真实环境写操作仅允许本机调用")
+        if request.headers.get("X-Real-Trade-Confirm") != "I CONFIRM REAL TRADING":
+            raise HTTPException(status_code=403, detail="真实环境写操作需要逐次确认")
+
+    def _trade_error(exc: Exception) -> HTTPException:
+        return HTTPException(status_code=502, detail=str(exc))
+
+    def _audit(action: str, contract: str, payload: dict, order_id=None, status="success", message=None) -> None:
+        if data.store is not None:
+            data.store.record_trade_log(
+                settings.trading_env, action, contract, payload,
+                order_id=order_id, status=status, message=message,
+            )
+
+    @app.get("/api/trade/status")
+    async def trade_status() -> dict[str, Any]:
+        return data.trade_status()
+
+    @app.get("/api/trade/account")
+    async def trade_account() -> Any:
+        client = _require_trade_client()
+        try:
+            return await client.get_account()
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
+
+    @app.get("/api/trade/positions")
+    async def trade_positions(contract: str | None = Query(None)) -> Any:
+        client = _require_trade_client()
+        try:
+            return await client.get_positions(contract)
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
+
+    @app.get("/api/trade/orders")
+    async def trade_orders(
+        status: str = Query("open"),
+        contract: str | None = Query(None),
+        limit: int = Query(100, ge=1, le=500),
+    ) -> Any:
+        client = _require_trade_client()
+        try:
+            return await client.get_orders(status, contract, limit)
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
+
+    @app.get("/api/trade/price_orders")
+    async def trade_price_orders(
+        status: str = Query("open"),
+        contract: str | None = Query(None),
+        limit: int = Query(100, ge=1, le=500),
+    ) -> Any:
+        client = _require_trade_client()
+        try:
+            return await client.get_price_orders(status, contract, limit)
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
+
+    @app.post("/api/trade/orders")
+    async def trade_place_order(
+        payload: dict = Body(...),
+        _confirm: None = Depends(_require_real_trade_confirmation),
+    ) -> Any:
+        client = _require_trade_client()
+        contract = contract_name(str(payload.get("contract", "")))
+        try:
+            result = await client.place_order(
+                contract,
+                float(payload.get("size", 0)),
+                price=payload.get("price", "0"),
+                tif=payload.get("tif", "ioc"),
+                reduce_only=bool(payload.get("reduce_only", False)),
+                close=bool(payload.get("close", False)),
+                text=payload.get("text", "t-ict"),
+            )
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"参数错误: {exc}") from exc
+        _audit("place_order", contract, payload, order_id=str(result.get("id")) if isinstance(result, dict) else None)
+        return result
+
+    @app.delete("/api/trade/orders/{order_id}")
+    async def trade_cancel_order(
+        order_id: str,
+        _confirm: None = Depends(_require_real_trade_confirmation),
+    ) -> Any:
+        client = _require_trade_client()
+        try:
+            result = await client.cancel_order(order_id)
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
+        _audit("cancel_order", "", {"order_id": order_id}, order_id=order_id)
+        return result
+
+    @app.put("/api/trade/orders/{order_id}")
+    async def trade_amend_order(
+        order_id: str,
+        payload: dict = Body(...),
+        _confirm: None = Depends(_require_real_trade_confirmation),
+    ) -> Any:
+        client = _require_trade_client()
+        try:
+            result = await client.amend_order(
+                order_id,
+                size=payload.get("size"),
+                price=payload.get("price"),
+            )
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
+        _audit("amend_order", "", {"order_id": order_id, **payload}, order_id=order_id)
+        return result
+
+    @app.post("/api/trade/positions/{contract}/close")
+    async def trade_close_position(
+        contract: str,
+        payload: dict = Body(default={}),
+        _confirm: None = Depends(_require_real_trade_confirmation),
+    ) -> Any:
+        client = _require_trade_client()
+        name = contract_name(contract)
+        try:
+            result = await client.close_position(
+                name,
+                size=payload.get("size"),
+                price=payload.get("price"),
+            )
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
+        _audit("close_position", name, payload)
+        return result
+
+    @app.post("/api/trade/positions/{contract}/leverage")
+    async def trade_set_leverage(
+        contract: str,
+        payload: dict = Body(...),
+        _confirm: None = Depends(_require_real_trade_confirmation),
+    ) -> Any:
+        client = _require_trade_client()
+        name = contract_name(contract)
+        try:
+            result = await client.set_leverage(name, int(payload.get("leverage", 0)))
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"参数错误: {exc}") from exc
+        _audit("set_leverage", name, payload)
+        return result
+
+    @app.post("/api/trade/price_orders")
+    async def trade_place_price_order(
+        payload: dict = Body(...),
+        _confirm: None = Depends(_require_real_trade_confirmation),
+    ) -> Any:
+        client = _require_trade_client()
+        name = contract_name(str(payload.get("contract", "")))
+        try:
+            result = await client.place_price_order(
+                name,
+                float(payload.get("size", 0)),
+                float(payload.get("trigger_price", 0)),
+                int(payload.get("rule", 1)),
+                close=bool(payload.get("close", True)),
+                order_price=payload.get("order_price", "0"),
+            )
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"参数错误: {exc}") from exc
+        _audit("place_price_order", name, payload, order_id=str(result.get("id")) if isinstance(result, dict) else None)
+        return result
+
+    @app.delete("/api/trade/price_orders/{order_id}")
+    async def trade_cancel_price_order(
+        order_id: str,
+        _confirm: None = Depends(_require_real_trade_confirmation),
+    ) -> Any:
+        client = _require_trade_client()
+        try:
+            result = await client.cancel_price_order(order_id)
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
+        _audit("cancel_price_order", "", {"order_id": order_id}, order_id=order_id)
+        return result
+
+    @app.get("/api/trade/records")
+    async def trade_records(limit: int = Query(100, ge=1, le=500)) -> list[dict[str, Any]]:
+        if data.store is None:
+            return []
+        return data.store.channel_trade_records(settings.trading_env, limit)
+
+    @app.get("/api/trade/auto")
+    async def trade_auto() -> dict[str, Any]:
+        return data.trade_auto()
+
+    @app.get("/api/trade/log")
+    async def trade_log(limit: int = Query(100, ge=1, le=500)) -> list[dict[str, Any]]:
+        return data.trade_log(limit)
 
     @app.post("/api/telegram/test")
     async def telegram_test() -> dict[str, Any]:

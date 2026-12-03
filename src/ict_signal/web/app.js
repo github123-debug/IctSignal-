@@ -9,6 +9,16 @@ const appState = {
   tgMessages: [],
   tgHasMore: false,
   tgTimer: null,
+  tradeStatus: null,
+  tradeAccount: null,
+  tradePositions: [],
+  tradeOrders: [],
+  tradePriceOrders: [],
+  tradeAuto: null,
+  tradeLog: [],
+  tradeRecords: [],
+  tradeLoading: false,
+  tradeTimer: null,
   contractFilter: "ALL",
   directionFilter: "ALL",
   logFilter: "ALL",
@@ -50,6 +60,11 @@ const configLabels = {
   tg_session_configured: "TG 登录会话",
   tg_backfill_limit: "回填条数",
   tg_proxy_configured: "TG 代理",
+  trading_enabled: "交易开关",
+  trading_env: "交易环境",
+  trading_api_configured: "交易 API 凭据",
+  llm_configured: "LLM 凭据",
+  auto_trade_enabled: "自动跟单",
 };
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -69,9 +84,14 @@ function initIcons(root = document) {
 }
 
 async function api(path, options = {}) {
+  const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+  if (path.startsWith("/api/trade/") && options.method && options.method !== "GET" && appState.tradeStatus?.env === "real") {
+    if (!window.confirm("此操作将修改真实资金账户，确认执行？")) throw new Error("已取消真实交易操作");
+    headers["X-Real-Trade-Confirm"] = "I CONFIRM REAL TRADING";
+  }
   const response = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
     ...options,
+    headers,
   });
   if (!response.ok) {
     let detail = `请求失败 (${response.status})`;
@@ -330,12 +350,13 @@ function renderLogs() {
 }
 
 function configValue(key, value) {
-  if (["telegram_token_configured", "telegram_chat_configured", "tg_api_configured", "tg_session_configured", "tg_proxy_configured"].includes(key)) {
+  if (["telegram_token_configured", "telegram_chat_configured", "tg_api_configured", "tg_session_configured", "tg_proxy_configured", "trading_api_configured", "llm_configured"].includes(key)) {
     return { text: value ? "已配置" : "未配置", className: value ? "is-ok" : "is-warn" };
   }
-  if (["telegram_enabled", "mitigation_use_close", "tg_listen_enabled"].includes(key)) {
+  if (["telegram_enabled", "mitigation_use_close", "tg_listen_enabled", "trading_enabled", "auto_trade_enabled"].includes(key)) {
     return { text: value ? "开启" : "关闭", className: value ? "is-ok" : "is-warn" };
   }
+  if (key === "trading_env") return { text: value === "real" ? "真实" : "模拟", className: value === "real" ? "is-warn" : "is-ok" };
   if (key === "universe") return { text: Array.isArray(value) ? value.join(", ") : "自动选择", className: "" };
   if (key === "min_quote_volume_usdt") return { text: `${formatCompact(value)} USDT`, className: "" };
   if (["poll_seconds"].includes(key)) return { text: `${value} 秒`, className: "" };
@@ -502,6 +523,374 @@ async function restartTgListener() {
   }
 }
 
+function tradeSide(size) {
+  return Number(size) > 0 ? "long" : "short";
+}
+
+function fmtMoney(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "--";
+  return number.toLocaleString("zh-CN", { maximumFractionDigits: 4 });
+}
+
+function tradeRecordTime(value) {
+  return value ? formatTime(value, true) : "--";
+}
+
+function tradeRecordEntry(record) {
+  if (record.entry_min != null || record.entry_max != null) {
+    if (record.entry_min != null && record.entry_max != null && Number(record.entry_min) !== Number(record.entry_max)) {
+      return `${formatPrice(record.entry_min)} – ${formatPrice(record.entry_max)}`;
+    }
+    return tradeRecordPrice(record.entry_min ?? record.entry_max);
+  }
+  return tradeRecordPrice(record.price);
+}
+
+function tradeRecordPrice(value) {
+  if (value == null || value === "" || !Number.isFinite(Number(value))) return "--";
+  return formatPrice(value);
+}
+
+function tradeRecordTargets(record) {
+  const targets = Array.isArray(record.take_profits) ? record.take_profits : [];
+  const values = targets.filter((value) => value != null && Number.isFinite(Number(value)));
+  return values.length ? values.map(tradeRecordPrice).join(" · ") : "--";
+}
+
+function tradeRecordBadge(value, kind) {
+  const labels = {
+    recognition: {
+      pending_model: "待 Agent 确认", processing: "识别中", identified: "已识别", review: "待核对", error: "识别失败",
+    },
+    execution: {
+      not_submitted: "未提交", disabled: "已关闭", pending: "待成交", open: "持仓中",
+      closed: "已平仓", review: "待核对", unknown: "结果未知", error: "执行失败",
+    },
+    fill: {
+      not_submitted: "未提交", unfilled: "未成交", partial: "部分成交", filled: "已成交", unknown: "未知",
+    },
+  };
+  const normalized = value || "unknown";
+  const label = labels[kind]?.[normalized] || normalized;
+  const warning = ["review", "error", "unknown", "pending_model"].includes(normalized);
+  const ok = ["identified", "open", "closed", "filled"].includes(normalized);
+  return `<span class="trade-record-status ${warning ? "is-warn" : ok ? "is-ok" : ""}">${escapeHTML(label)}</span>`;
+}
+
+function renderTradeRecords() {
+  const body = $("#tradeRecordsBody");
+  const empty = $("#tradeRecordsEmpty");
+  const records = appState.tradeRecords || [];
+  $("#tradeRecordCount").textContent = `${records.length} 条`;
+  body.innerHTML = records.map((record) => {
+    const direction = record.direction ? String(record.direction).toUpperCase() : "--";
+    const takeProfits = tradeRecordTargets(record);
+    const rawText = String(record.raw_text || "");
+    const messageId = record.message_id == null ? "--" : `#${record.message_id}`;
+    const leverage = record.leverage == null ? "--" : `${escapeHTML(record.leverage)}x`;
+    const positionPct = record.position_pct == null ? "--" : `${escapeHTML(record.position_pct)}%`;
+    const requested = record.requested_size == null ? "--" : escapeHTML(record.requested_size);
+    const filled = record.filled_size == null ? "--" : escapeHTML(record.filled_size);
+    const orderId = record.entry_order_id == null ? "--" : escapeHTML(record.entry_order_id);
+    const reason = record.reason ? `<span class="trade-record-reason">${escapeHTML(record.reason)}</span>` : "";
+    const raw = rawText ? `<details class="trade-record-raw"><summary>原始消息</summary><pre>${escapeHTML(rawText)}</pre></details>` : "";
+    return `<tr>
+      <td><time>${escapeHTML(tradeRecordTime(record.sent_at))}</time><span class="trade-record-sub">${escapeHTML(messageId)} · ${escapeHTML(record.signal_code || "消息")}</span>${raw}</td>
+      <td><strong>${escapeHTML(record.contract || "--")}</strong><span class="trade-record-sub">${escapeHTML(direction)} · ${escapeHTML(record.action || "--")}</span></td>
+      <td>${escapeHTML(tradeRecordEntry(record))}<span class="trade-record-sub">${escapeHTML(record.order_type || "--")}</span></td>
+      <td>${escapeHTML(tradeRecordPrice(record.sl))}<span class="trade-record-sub">TP ${escapeHTML(takeProfits)}</span></td>
+      <td>${leverage}<span class="trade-record-sub">${positionPct}</span></td>
+      <td>${tradeRecordBadge(record.recognition_status, "recognition")}</td>
+      <td>${tradeRecordBadge(record.execution_status, "execution")}<span class="trade-record-sub">${tradeRecordBadge(record.fill_status, "fill")}</span></td>
+      <td>${requested}<span class="trade-record-sub">${filled}</span></td>
+      <td>${orderId}${reason}</td>
+    </tr>`;
+  }).join("");
+  body.closest("table").classList.toggle("is-hidden", records.length === 0);
+  empty.classList.toggle("is-hidden", records.length !== 0);
+}
+
+function renderTradeEnv() {
+  const status = appState.tradeStatus;
+  const banner = $("#tradeEnvBanner");
+  if (!status) { banner.innerHTML = ""; return; }
+  if (!status.enabled) {
+    banner.className = "trade-env is-off";
+    banner.textContent = "交易未启用：请在 .env 配置 TRADING_ENABLED 与对应环境的 API Key 后重启监控台";
+    return;
+  }
+  const real = status.env === "real";
+  banner.className = `trade-env ${real ? "is-real" : "is-demo"}`;
+  banner.textContent = `${real ? "⚠ 真实资金环境" : "模拟环境（TestNet）"} · ${status.base_url}`;
+  $("#tradeRealConfirm").classList.toggle("is-hidden", !real);
+}
+
+function renderTradeAccount() {
+  const account = appState.tradeAccount;
+  const strip = $("#tradeAccountStrip");
+  if (!account) { strip.innerHTML = ""; return; }
+  const cells = [
+    ["总额", account.total],
+    ["可用", account.available],
+    ["未实现盈亏", account.unrealised_pnl],
+    ["持仓保证金", account.position_margin],
+    ["委托保证金", account.order_margin],
+  ];
+  strip.innerHTML = cells.map(([label, value]) =>
+    `<div class="trade-account-cell"><span>${escapeHTML(label)}</span><strong>${fmtMoney(value)}</strong></div>`).join("");
+}
+
+function renderTradePositions() {
+  const rows = appState.tradePositions || [];
+  $("#tradePositionsBody").innerHTML = rows.map((position) => {
+    const direction = tradeSide(position.size);
+    const pnlClass = Number(position.unrealised_pnl) >= 0 ? "positive" : "negative";
+    return `<tr>
+      <td>${escapeHTML(position.contract)}</td>
+      <td><span class="direction-badge direction-${direction}">${direction === "long" ? "LONG" : "SHORT"}</span></td>
+      <td>${escapeHTML(position.size)}</td><td>${fmtMoney(position.entry_price)}</td>
+      <td>${fmtMoney(position.mark_price)}</td><td>${fmtMoney(position.liq_price)}</td>
+      <td>${escapeHTML(position.leverage)}</td><td class="${pnlClass}">${fmtMoney(position.unrealised_pnl)}</td>
+      <td class="trade-actions">
+        <button class="text-button" data-trade-add data-contract="${escapeHTML(position.contract)}" data-dir="${direction}">加仓</button>
+        <button class="text-button" data-trade-tp data-contract="${escapeHTML(position.contract)}" data-size="${escapeHTML(position.size)}">止盈止损</button>
+        <button class="text-button" data-trade-close data-contract="${escapeHTML(position.contract)}">平仓</button>
+      </td></tr>`;
+  }).join("");
+}
+
+function renderTradeOrders() {
+  const rows = appState.tradeOrders || [];
+  $("#tradeOrdersBody").innerHTML = rows.map((order) => {
+    const direction = tradeSide(order.size);
+    return `<tr>
+      <td>${escapeHTML(order.contract)}</td>
+      <td><span class="direction-badge direction-${direction}">${direction === "long" ? "LONG" : "SHORT"}</span></td>
+      <td>${escapeHTML(order.size)}</td><td>${fmtMoney(order.price)}</td><td>${escapeHTML(order.left)}</td>
+      <td><button class="text-button" data-trade-cancel="${escapeHTML(order.id)}">撤单</button></td></tr>`;
+  }).join("");
+}
+
+function renderTradePriceOrders() {
+  const rows = appState.tradePriceOrders || [];
+  $("#tradePriceOrdersBody").innerHTML = rows.map((order) => {
+    const trigger = order.trigger || {};
+    return `<tr>
+      <td>${escapeHTML(order.contract)}</td><td>${fmtMoney(trigger.price)}</td>
+      <td>${escapeHTML(trigger.rule === 1 ? "≥" : trigger.rule === 2 ? "≤" : trigger.rule)}</td>
+      <td>${escapeHTML(order.size ?? "")}</td>
+      <td><button class="text-button" data-trade-cancel-price="${escapeHTML(order.id)}">撤销</button></td></tr>`;
+  }).join("");
+}
+
+function renderTradeAuto() {
+  const auto = appState.tradeAuto;
+  const card = $("#tradeAutoCard");
+  if (!auto) { card.innerHTML = ""; return; }
+  const trader = auto.trader || {};
+  const open = auto.open_trades || [];
+  const chips = open.map((position) =>
+    `<span class="trade-auto-chip">${escapeHTML(position.contract)} ${escapeHTML(position.direction)} · ${escapeHTML(position.filled_size ?? position.size ?? 0)} 张 · ${escapeHTML(position.status)}${position.error ? ` · ${escapeHTML(position.error)}` : ""}</span>`).join("");
+  const decisions = (auto.decisions || []).slice(0, 5).map((decision) => {
+    let intent = {}, result = {};
+    try { intent = JSON.parse(decision.intent || "{}") || {}; result = JSON.parse(decision.result || "{}") || {}; } catch (_) { /* show status even when a legacy row has no JSON */ }
+    return `<span>#${escapeHTML(decision.message_id)} · ${escapeHTML(intent.action || "识别")} ${escapeHTML(intent.contract || "")} · ${escapeHTML(decision.status)}${result.reason || result.error ? ` · ${escapeHTML(result.reason || result.error)}` : ""}</span>`;
+  }).join("");
+  card.innerHTML = `<div class="trade-auto-head">
+    <strong>频道 Agent：${auto.enabled ? "开启" : "关闭"}</strong>
+    <span>环境 ${auto.trading_env === "real" ? "真实" : "模拟"} · LLM ${auto.llm_configured ? "已配置" : "未配置"} · 已识别 ${trader.processed || 0}</span>
+    ${trader.last_error ? `<span class="negative">最近错误：${escapeHTML(trader.last_error)}</span>` : ""}
+    ${decisions}
+  </div>
+  ${chips ? `<div class="trade-auto-positions">${chips}</div>` : ""}`;
+}
+
+function renderTradeLog() {
+  const rows = appState.tradeLog || [];
+  $("#tradeLogBody").innerHTML = rows.map((row) =>
+    `<tr><td>${escapeHTML(row.created_at)}</td><td>${escapeHTML(row.env)}</td>
+    <td>${escapeHTML(row.action)}</td><td>${escapeHTML(row.contract)}</td>
+    <td>${escapeHTML(row.order_id || "--")}</td>
+    <td><span class="delivery-badge ${row.status === "success" ? "delivery-sent" : "delivery-failed"}">${escapeHTML(row.status)}</span></td></tr>`).join("");
+}
+
+async function loadTrade() {
+  if (appState.tradeLoading) return;
+  appState.tradeLoading = true;
+  let recordsLoaded = false;
+  try {
+    try {
+      const records = await api("/api/trade/records?limit=100");
+      appState.tradeRecords = Array.isArray(records) ? records : [];
+      recordsLoaded = true;
+      renderTradeRecords();
+    } catch (error) {
+      if (!appState.tradeRecords.length) {
+        $("#tradeRecordCount").textContent = "记录暂不可用";
+      }
+      console.warn("频道消息记录加载失败", error);
+    }
+
+    let status;
+    try {
+      status = await api("/api/trade/status");
+      appState.tradeStatus = status;
+      renderTradeEnv();
+    } catch (error) {
+      toast(error.message, true);
+      return;
+    }
+    if (!status.enabled) return;
+
+    const endpoints = [
+      ["tradeAccount", "/api/trade/account", null],
+      ["tradePositions", "/api/trade/positions", []],
+      ["tradeOrders", "/api/trade/orders?status=open", []],
+      ["tradePriceOrders", "/api/trade/price_orders?status=open", []],
+      ["tradeAuto", "/api/trade/auto", null],
+      ["tradeLog", "/api/trade/log?limit=100", []],
+    ];
+    const settled = await Promise.allSettled(endpoints.map(([, path]) => api(path)));
+    let privateRequestFailed = false;
+    settled.forEach((result, index) => {
+      const [key] = endpoints[index];
+      if (result.status === "fulfilled") {
+        appState[key] = result.value;
+      } else {
+        privateRequestFailed = true;
+      }
+    });
+    if (appState.tradeAccount) renderTradeAccount();
+    if (appState.tradePositions) renderTradePositions();
+    if (appState.tradeOrders) renderTradeOrders();
+    if (appState.tradePriceOrders) renderTradePriceOrders();
+    if (appState.tradeAuto) renderTradeAuto();
+    if (appState.tradeLog) renderTradeLog();
+    if (privateRequestFailed) {
+      $("#tradePollTime").textContent = `部分账户数据暂不可用 · ${formatTime(new Date().toISOString())}`;
+    } else {
+      $("#tradePollTime").textContent = `更新于 ${formatTime(new Date().toISOString())}`;
+    }
+  } finally {
+    appState.tradeLoading = false;
+    if (recordsLoaded) renderTradeRecords();
+  }
+}
+
+function startTradePolling() {
+  stopTradePolling();
+  loadTrade();
+  appState.tradeTimer = setInterval(() => {
+    const view = $("#view-trade");
+    if (!document.hidden && view && view.classList.contains("is-active")) loadTrade();
+  }, 5000);
+}
+
+function stopTradePolling() {
+  if (appState.tradeTimer) {
+    clearInterval(appState.tradeTimer);
+    appState.tradeTimer = null;
+  }
+}
+
+function openTradeOrderDialog() {
+  $("#tradeContract").value = "";
+  $("#tradeSize").value = "";
+  $("#tradePrice").value = "0";
+  $("#tradeTp").value = "";
+  $("#tradeSl").value = "";
+  renderTradeEnv();
+  $("#tradeOrderDialog").showModal();
+}
+
+async function submitTradeOrder() {
+  const contract = $("#tradeContract").value.trim().toUpperCase();
+  const direction = $("#tradeDirection").value;
+  const size = Number($("#tradeSize").value);
+  const price = Number($("#tradePrice").value || 0);
+  const tp = $("#tradeTp").value ? Number($("#tradeTp").value) : null;
+  const sl = $("#tradeSl").value ? Number($("#tradeSl").value) : null;
+  if (!contract || !Number.isFinite(size) || size === 0) {
+    toast("请填写合约和张数", true);
+    return;
+  }
+  const real = appState.tradeStatus && appState.tradeStatus.env === "real";
+  if (real && !$("#tradeConfirmReal").checked) {
+    toast("真实资金环境需勾选确认", true);
+    return;
+  }
+  const signed = direction === "long" ? Math.abs(size) : -Math.abs(size);
+  try {
+    const result = await api("/api/trade/orders", {
+      method: "POST",
+      body: JSON.stringify({ contract, size: signed, price }),
+    });
+    toast(`下单成功 ${result.id || ""}`);
+    const triggers = [
+      [tp, direction === "long" ? 1 : 2],
+      [sl, direction === "long" ? 2 : 1],
+    ];
+    for (const [trigger, rule] of triggers) {
+      if (trigger) {
+        await api("/api/trade/price_orders", {
+          method: "POST",
+          body: JSON.stringify({ contract, size: -signed, trigger_price: trigger, rule, close: true }),
+        });
+      }
+    }
+    $("#tradeOrderDialog").close();
+    loadTrade();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function tradeRowAction(type, contract, extra) {
+  const real = appState.tradeStatus && appState.tradeStatus.env === "real";
+  try {
+    if (type === "close") {
+      if (real && !window.confirm(`确认平仓 ${contract}（真实资金环境）？`)) return;
+      await api(`/api/trade/positions/${contract}/close`, { method: "POST", body: JSON.stringify({}) });
+      toast("已平仓");
+    } else if (type === "add") {
+      const value = window.prompt(`加仓 ${contract}（${extra.direction}），张数：`);
+      if (!value) return;
+      const signed = extra.direction === "long" ? Math.abs(Number(value)) : -Math.abs(Number(value));
+      if (!Number.isFinite(signed) || signed === 0) { toast("张数无效", true); return; }
+      await api("/api/trade/orders", { method: "POST", body: JSON.stringify({ contract, size: signed, price: "0" }) });
+      toast("加仓已提交");
+    } else if (type === "tp") {
+      const direction = tradeSide(extra.size);
+      const size = Number(extra.size);
+      const tp = window.prompt(`止盈触发价（留空跳过）：`);
+      const sl = window.prompt(`止损触发价（留空跳过）：`);
+      if (tp) await api("/api/trade/price_orders", { method: "POST", body: JSON.stringify({ contract, size: -size, trigger_price: Number(tp), rule: direction === "long" ? 1 : 2, close: true }) });
+      if (sl) await api("/api/trade/price_orders", { method: "POST", body: JSON.stringify({ contract, size: -size, trigger_price: Number(sl), rule: direction === "long" ? 2 : 1, close: true }) });
+      toast("止盈止损已提交");
+    }
+    loadTrade();
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function cancelTradeOrder(orderId) {
+  try {
+    await api(`/api/trade/orders/${orderId}`, { method: "DELETE" });
+    toast("已撤单");
+    loadTrade();
+  } catch (error) { toast(error.message, true); }
+}
+
+async function cancelTradePriceOrder(orderId) {
+  try {
+    await api(`/api/trade/price_orders/${orderId}`, { method: "DELETE" });
+    toast("已撤销");
+    loadTrade();
+  } catch (error) { toast(error.message, true); }
+}
+
 function bindStateRows(root) {
   $$('tr[data-symbol]', root).forEach((row) => row.addEventListener("click", () => openContract(row.dataset.symbol)));
 }
@@ -605,6 +994,11 @@ function switchView(name, updateHash = true) {
   } else {
     stopTgPolling();
   }
+  if (name === "trade") {
+    startTradePolling();
+  } else {
+    stopTradePolling();
+  }
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
@@ -665,6 +1059,24 @@ function initEvents() {
   $("#tgSearch").addEventListener("input", renderTgMessages);
   $("#tgRestart").addEventListener("click", restartTgListener);
   $("#tgLoadMore").addEventListener("click", () => loadTg({ older: true }));
+  $("#tradeNewOrder").addEventListener("click", openTradeOrderDialog);
+  $("#tradeRefreshBtn").addEventListener("click", loadTrade);
+  $("#tradeSubmit").addEventListener("click", submitTradeOrder);
+  $("#tradePositionsBody").addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    if (!button) return;
+    if (button.dataset.tradeClose) tradeRowAction("close", button.dataset.tradeClose, {});
+    else if (button.dataset.tradeAdd) tradeRowAction("add", button.dataset.tradeAdd, { direction: button.dataset.dir });
+    else if (button.dataset.tradeTp) tradeRowAction("tp", button.dataset.tradeTp, { size: button.dataset.size });
+  });
+  $("#tradeOrdersBody").addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    if (button && button.dataset.tradeCancel) cancelTradeOrder(button.dataset.tradeCancel);
+  });
+  $("#tradePriceOrdersBody").addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    if (button && button.dataset.tradeCancelPrice) cancelTradePriceOrder(button.dataset.tradeCancelPrice);
+  });
   bindSegmented("#stateFilters", "contractFilter", renderContracts);
   bindSegmented("#directionFilters", "directionFilter", renderSignals);
   bindSegmented("#logFilters", "logFilter", renderLogs);

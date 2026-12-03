@@ -68,8 +68,92 @@ class SignalStore:
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+
+            CREATE TABLE IF NOT EXISTS trade_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                env TEXT NOT NULL,
+                action TEXT NOT NULL,
+                contract TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                order_id TEXT,
+                status TEXT NOT NULL,
+                message TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_trade_log_created
+                ON trade_log(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS auto_trades (
+                fingerprint TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                contract TEXT NOT NULL,
+                size REAL NOT NULL,
+                entry_order_id TEXT,
+                tp_order_id TEXT,
+                sl_order_id TEXT,
+                status TEXT NOT NULL DEFAULT 'open',
+                error TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_auto_trades_status
+                ON auto_trades(status);
+
+            CREATE TABLE IF NOT EXISTS managed_trades (
+                env TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                contract TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                status TEXT NOT NULL,
+                state TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(env, fingerprint)
+            );
+            CREATE INDEX IF NOT EXISTS idx_managed_trades_scope
+                ON managed_trades(env, chat_id, status);
+            CREATE TABLE IF NOT EXISTS agent_decisions (
+                env TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                intent TEXT,
+                result TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(env, chat_id, message_id)
+            );
+            CREATE TABLE IF NOT EXISTS channel_trade_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                env TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                sent_ts INTEGER NOT NULL,
+                raw_text TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                recognition_status TEXT NOT NULL,
+                execution_status TEXT NOT NULL,
+                reason TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(env, chat_id, message_id)
+            );
+            CREATE TABLE IF NOT EXISTS trade_operations (
+                env TEXT NOT NULL,
+                operation_key TEXT NOT NULL,
+                action TEXT NOT NULL,
+                contract TEXT NOT NULL,
+                status TEXT NOT NULL,
+                request TEXT NOT NULL,
+                response TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(env, operation_key)
+            );
             """
         )
+        columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(agent_decisions)")}
+        if "llm_metadata" not in columns:
+            self.connection.execute("ALTER TABLE agent_decisions ADD COLUMN llm_metadata TEXT")
         self.connection.commit()
 
     def load_runtime(self, symbol: str) -> RuntimeState | None:
@@ -195,6 +279,12 @@ class SignalStore:
         self.connection.commit()
         return cursor.rowcount == 1
 
+    def tg_message(self, chat_id: int, message_id: int) -> dict | None:
+        row = self.connection.execute(
+            "SELECT * FROM tg_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id)
+        ).fetchone()
+        return dict(row) if row else None
+
     def tg_max_message_id(self, chat_id: int) -> int:
         row = self.connection.execute(
             "SELECT MAX(message_id) AS max_id FROM tg_messages WHERE chat_id = ?",
@@ -258,6 +348,217 @@ class SignalStore:
             "SELECT value FROM tg_state WHERE key = ?", (key,)
         ).fetchone()
         return str(row["value"]) if row else None
+
+    def record_trade_log(
+        self,
+        env: str,
+        action: str,
+        contract: str,
+        payload: dict,
+        order_id: str | None = None,
+        status: str = "success",
+        message: str | None = None,
+    ) -> None:
+        self.connection.execute(
+            """
+            INSERT INTO trade_log(env, action, contract, payload, order_id, status, message)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                env,
+                action,
+                contract,
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                order_id,
+                status,
+                message,
+            ),
+        )
+        self.connection.commit()
+
+    def record_auto_trade(
+        self,
+        fingerprint: str,
+        symbol: str,
+        direction: str,
+        contract: str,
+        size: float,
+        entry_order_id: str | None = None,
+        tp_order_id: str | None = None,
+        sl_order_id: str | None = None,
+        status: str = "open",
+        error: str | None = None,
+    ) -> bool:
+        cursor = self.connection.execute(
+            """
+            INSERT OR IGNORE INTO auto_trades(
+                fingerprint, symbol, direction, contract, size,
+                entry_order_id, tp_order_id, sl_order_id, status, error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                fingerprint,
+                symbol,
+                direction,
+                contract,
+                size,
+                entry_order_id,
+                tp_order_id,
+                sl_order_id,
+                status,
+                error,
+            ),
+        )
+        self.connection.commit()
+        return cursor.rowcount == 1
+
+    def update_auto_trade(self, fingerprint: str, **fields) -> None:
+        allowed = {
+            "entry_order_id",
+            "tp_order_id",
+            "sl_order_id",
+            "status",
+            "error",
+            "size",
+        }
+        updates = {key: value for key, value in fields.items() if key in allowed}
+        if not updates:
+            return
+        assignments = ", ".join(f"{key} = ?" for key in updates)
+        assignments += ", updated_at = CURRENT_TIMESTAMP"
+        params = [*updates.values(), fingerprint]
+        self.connection.execute(
+            f"UPDATE auto_trades SET {assignments} WHERE fingerprint = ?", params
+        )
+        self.connection.commit()
+
+    def auto_trade_by_fingerprint(self, fingerprint: str) -> sqlite3.Row | None:
+        return self.connection.execute(
+            "SELECT * FROM auto_trades WHERE fingerprint = ?", (fingerprint,)
+        ).fetchone()
+
+    def open_auto_trades(self) -> list[sqlite3.Row]:
+        return self.connection.execute(
+            "SELECT * FROM auto_trades WHERE status = 'open' ORDER BY created_at DESC"
+        ).fetchall()
+
+    def recent_trade_log(self, limit: int = 100) -> list[sqlite3.Row]:
+        return self.connection.execute(
+            "SELECT * FROM trade_log ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+
+    def save_channel_trade_record(self, env: str, message: dict, payload: dict, *,
+                                  recognition_status: str, execution_status: str,
+                                  reason: str = '') -> None:
+        from .trade_records import extract_signal_preview
+        preview = extract_signal_preview(str(message.get('text') or '')) or {}
+        payload = {**preview, **{key: value for key, value in payload.items() if value is not None}}
+        self.connection.execute(
+            """INSERT INTO channel_trade_records(env,chat_id,message_id,sent_ts,raw_text,
+                payload,recognition_status,execution_status,reason) VALUES (?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(env,chat_id,message_id) DO UPDATE SET
+                payload=excluded.payload, recognition_status=excluded.recognition_status,
+                execution_status=excluded.execution_status, reason=excluded.reason
+                WHERE excluded.recognition_status <> 'pending_model'""",
+            (env, message['chat_id'], message['message_id'], message['sent_ts'],
+             message.get('text') or '', json.dumps(payload, ensure_ascii=False),
+             recognition_status, execution_status, reason),
+        )
+        self.connection.commit()
+
+    def channel_trade_records(self, env: str, limit: int = 100) -> list[dict]:
+        from .trade_records import trade_record_view
+        rows = self.connection.execute(
+            'SELECT * FROM channel_trade_records WHERE env=? ORDER BY sent_ts DESC,id DESC LIMIT ?',
+            (env, limit),
+        ).fetchall()
+        results = []
+        for row in rows:
+            decision = self.connection.execute(
+                'SELECT * FROM agent_decisions WHERE env=? AND chat_id=? AND message_id=?',
+                (env, row['chat_id'], row['message_id']),
+            ).fetchone()
+            state = self.connection.execute(
+                'SELECT state FROM managed_trades WHERE env=? AND fingerprint=?',
+                (env, f"tg:{row['chat_id']}:{row['message_id']}"),
+            ).fetchone()
+            results.append(trade_record_view(dict(row), dict(decision) if decision else None,
+                                            json.loads(state['state']) if state else None))
+        return results
+
+    def managed_trades(self, env: str, chat_id: int | None = None) -> list[dict]:
+        query = "SELECT state FROM managed_trades WHERE env = ?"
+        params: list = [env]
+        if chat_id is not None:
+            query += " AND chat_id = ?"
+            params.append(chat_id)
+        query += " ORDER BY updated_at DESC"
+        return [json.loads(row["state"]) for row in self.connection.execute(query, params)]
+
+    def save_managed_trade(self, env: str, state: dict) -> None:
+        self.connection.execute(
+            """INSERT INTO managed_trades(env, fingerprint, chat_id, message_id,
+                contract, direction, status, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(env, fingerprint) DO UPDATE SET status=excluded.status,
+                state=excluded.state, updated_at=CURRENT_TIMESTAMP""",
+            (env, state["fingerprint"], state["chat_id"], state["message_id"],
+             state["contract"], state["direction"], state["status"],
+             json.dumps(state, ensure_ascii=False)),
+        )
+        self.connection.commit()
+
+    def claim_agent_message(self, env: str, chat_id: int, message_id: int) -> bool:
+        cursor = self.connection.execute(
+            "INSERT OR IGNORE INTO agent_decisions(env, chat_id, message_id, status) "
+            "VALUES (?, ?, ?, 'processing')", (env, chat_id, message_id),
+        )
+        self.connection.commit()
+        return cursor.rowcount == 1
+
+    def finish_agent_message(self, env: str, chat_id: int, message_id: int,
+                             status: str, intent: dict | None, result: dict,
+                             llm_metadata: dict | None = None) -> None:
+        self.connection.execute(
+            "UPDATE agent_decisions SET status=?, intent=?, result=?, llm_metadata=?, "
+            "updated_at=CURRENT_TIMESTAMP WHERE env=? AND chat_id=? AND message_id=?",
+            (status, json.dumps(intent, ensure_ascii=False), json.dumps(result, ensure_ascii=False),
+             json.dumps(llm_metadata or {}, ensure_ascii=False), env, chat_id, message_id),
+        )
+        self.connection.commit()
+
+    def recent_agent_decisions(self, env: str, limit: int = 100) -> list[dict]:
+        return [dict(row) for row in self.connection.execute(
+            "SELECT * FROM agent_decisions WHERE env=? ORDER BY updated_at DESC LIMIT ?",
+            (env, limit),
+        )]
+
+    def claim_trade_operation(self, env: str, key: str, action: str,
+                              contract: str, request: dict) -> bool:
+        cursor = self.connection.execute(
+            "INSERT OR IGNORE INTO trade_operations(env, operation_key, action, contract, "
+            "status, request) VALUES (?, ?, ?, ?, 'submitting', ?)",
+            (env, key, action, contract, json.dumps(request)),
+        )
+        self.connection.commit()
+        return cursor.rowcount == 1
+
+    def finish_trade_operation(self, env: str, key: str, status: str, response: dict) -> None:
+        self.connection.execute(
+            "UPDATE trade_operations SET status=?, response=?, updated_at=CURRENT_TIMESTAMP "
+            "WHERE env=? AND operation_key=?", (status, json.dumps(response), env, key),
+        )
+        self.connection.commit()
+
+    def trade_operation(self, env: str, key: str) -> dict | None:
+        row = self.connection.execute(
+            "SELECT * FROM trade_operations WHERE env=? AND operation_key=?", (env, key),
+        ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["request"] = json.loads(result["request"])
+        result["response"] = json.loads(result["response"]) if result["response"] else None
+        return result
 
     def close(self) -> None:
         self.connection.close()

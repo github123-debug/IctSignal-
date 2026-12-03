@@ -34,6 +34,9 @@
           <button class="nav-item" data-view="tg" type="button">
             <i data-lucide="messages-square"></i><span>群消息</span>
           </button>
+          <button class="nav-item" data-view="trade" type="button">
+            <i data-lucide="wallet-cards"></i><span>交易</span>
+          </button>
           <button class="nav-item" data-view="logs" type="button">
             <i data-lucide="terminal-square"></i><span>日志</span>
           </button>
@@ -262,6 +265,80 @@
             </div>
           </section>
 
+          <section class="view" id="view-trade" data-title="合约交易" data-label="交易">
+            <section class="table-section trade-record-section">
+              <div class="section-heading">
+                <div><span class="eyebrow">CHANNEL SIGNALS</span><h2>频道消息处理记录</h2></div>
+                <span class="quiet-value" id="tradeRecordCount">0 条</span>
+              </div>
+              <div class="table-wrap large-table trade-record-wrap">
+                <table>
+                  <thead><tr><th>时间 / 消息</th><th>合约 / 方向 / 动作</th><th>入场 / 类型</th><th>止损 / 止盈</th><th>杠杆 / 仓位</th><th>识别状态</th><th>执行 / 成交</th><th>请求 / 成交张数</th><th>订单 / 说明</th></tr></thead>
+                  <tbody id="tradeRecordsBody"></tbody>
+                </table>
+                <div class="empty-state" id="tradeRecordsEmpty"><i data-lucide="messages-square"></i><strong>尚无频道消息处理记录</strong></div>
+              </div>
+            </section>
+            <div class="trade-env" id="tradeEnvBanner"></div>
+            <div class="trade-account" id="tradeAccountStrip"></div>
+            <div class="view-toolbar">
+              <button class="command-button is-primary" id="tradeNewOrder" type="button">
+                <i data-lucide="plus"></i><span>下单</span>
+              </button>
+              <button class="command-button" id="tradeRefreshBtn" type="button">
+                <i data-lucide="refresh-cw"></i><span>刷新</span>
+              </button>
+              <span class="toolbar-count" id="tradePollTime">--</span>
+            </div>
+            <div class="trade-auto" id="tradeAutoCard"></div>
+            <div class="trade-grid">
+              <section class="panel">
+                <div class="section-heading">
+                  <div><span class="eyebrow">POSITIONS</span><h2>持仓</h2></div>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>合约</th><th>方向</th><th>张数</th><th>开仓价</th><th>标记价</th><th>强平价</th><th>杠杆</th><th>未实现盈亏</th><th>操作</th></tr></thead>
+                    <tbody id="tradePositionsBody"></tbody>
+                  </table>
+                </div>
+              </section>
+              <section class="panel">
+                <div class="section-heading">
+                  <div><span class="eyebrow">OPEN ORDERS</span><h2>挂单</h2></div>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>合约</th><th>方向</th><th>张数</th><th>委托价</th><th>剩余</th><th>操作</th></tr></thead>
+                    <tbody id="tradeOrdersBody"></tbody>
+                  </table>
+                </div>
+              </section>
+              <section class="panel">
+                <div class="section-heading">
+                  <div><span class="eyebrow">PRICE ORDERS</span><h2>止盈 / 止损</h2></div>
+                </div>
+                <div class="table-wrap">
+                  <table>
+                    <thead><tr><th>合约</th><th>触发价</th><th>规则</th><th>张数</th><th>操作</th></tr></thead>
+                    <tbody id="tradePriceOrdersBody"></tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+            <div class="table-section">
+              <div class="section-heading">
+                <div><span class="eyebrow">AUDIT</span><h2>交易日志</h2></div>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>时间</th><th>环境</th><th>动作</th><th>合约</th><th>订单号</th><th>结果</th></tr></thead>
+                  <tbody id="tradeLogBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
           <section class="view" id="view-logs" data-title="运行日志" data-label="日志">
             <div class="view-toolbar">
               <div class="segmented-control" id="logFilters" aria-label="日志筛选">
@@ -303,6 +380,30 @@
         <button class="icon-button" data-dialog-close type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
       </div>
       <pre class="signal-message" id="signalMessage"></pre>
+    </dialog>
+
+    <dialog class="detail-dialog" id="tradeOrderDialog">
+      <div class="dialog-header">
+        <div><span class="eyebrow">PLACE ORDER</span><h2>下单</h2></div>
+        <button class="icon-button" data-dialog-close type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
+      </div>
+      <div class="dialog-body trade-form">
+        <label class="trade-field"><span>合约</span><input id="tradeContract" placeholder="BTC_USDT" autocomplete="off"></label>
+        <label class="trade-field"><span>方向</span>
+          <select id="tradeDirection"><option value="long">做多</option><option value="short">做空</option></select>
+        </label>
+        <label class="trade-field"><span>张数</span><input id="tradeSize" type="number" step="any" placeholder="1"></label>
+        <label class="trade-field"><span>委托价（0=市价）</span><input id="tradePrice" type="number" step="any" value="0"></label>
+        <label class="trade-field"><span>止盈价（可选）</span><input id="tradeTp" type="number" step="any"></label>
+        <label class="trade-field"><span>止损价（可选）</span><input id="tradeSl" type="number" step="any"></label>
+        <label class="trade-confirm is-hidden" id="tradeRealConfirm">
+          <input id="tradeConfirmReal" type="checkbox"><span>我已确认这是真实资金环境</span>
+        </label>
+        <div class="trade-submit-row">
+          <button class="command-button" data-dialog-close type="button">取消</button>
+          <button class="command-button is-primary" id="tradeSubmit" type="button">提交订单</button>
+        </div>
+      </div>
     </dialog>
 
     <div class="toast-region" id="toastRegion" aria-live="polite"></div>

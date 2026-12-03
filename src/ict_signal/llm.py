@@ -1,0 +1,263 @@
+from __future__ import annotations
+
+import json
+import math
+import re
+from typing import Any
+
+import httpx
+
+from .trading import TradeIntent
+from .agent_skill import MESSAGE_LIMIT, compact_context, load_channel_skill, skill_version
+
+SYSTEM_PROMPT = load_channel_skill()
+
+_ACTIONS = {"open", "add", "reduce", "close", "move_stop", "ignore", "review"}
+_FIELDS = {
+    "is_trading", "action", "contract", "direction", "size", "price", "tp", "sl",
+    "confidence", "leverage", "position_pct", "position_pct_max", "order_type",
+    "take_profits", "reduce_pct", "move_sl_to_entry", "target_fingerprint",
+    "target_message_id", "price_tolerance", "requires_review", "reason", "entry_min", "entry_max",
+}
+_FENCE = re.compile(r"\A```(?:json)?\s*\n?(.*?)\n?```\Z", re.DOTALL)
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+def _reject_constant(value: str) -> None:
+    raise LLMError("Non-finite JSON number is not allowed")
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise LLMError("Duplicate JSON field is not allowed")
+        result[key] = value
+    return result
+
+
+def _extract_json(content: str) -> dict[str, Any]:
+    if not isinstance(content, str):
+        raise LLMError("Model content must be a JSON string")
+    text = content.strip()
+    if text.startswith("```"):
+        match = _FENCE.fullmatch(text)
+        if not match:
+            raise LLMError("Invalid JSON code fence")
+        text = match.group(1).strip()
+    try:
+        value = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_unique_object)
+    except (ValueError, TypeError) as exc:
+        raise LLMError("Model output must contain only one JSON object") from exc
+    if not isinstance(value, dict):
+        raise LLMError("Model output must be a JSON object")
+    return value
+
+
+def _number(value: Any, field: str = "number", *, maximum: float | None = None) -> float | None:
+    if value is None:
+        return None
+    if type(value) not in (int, float):
+        raise LLMError(f"{field} must be a JSON number")
+    try:
+        number = float(value)
+    except (ValueError, OverflowError) as exc:
+        raise LLMError(f"{field} must be finite") from exc
+    if not math.isfinite(number):
+        raise LLMError(f"{field} must be finite")
+    minimum = 0 if maximum is not None else 0.0
+    if number < minimum or (maximum is None and number == 0):
+        raise LLMError(f"{field} is outside its valid range")
+    if maximum is not None and number > maximum:
+        raise LLMError(f"{field} is outside its valid range")
+    return number
+
+
+def _boolean(data: dict[str, Any], field: str, default: bool = False) -> bool:
+    value = data.get(field, default)
+    if type(value) is not bool:
+        raise LLMError(f"{field} must be a JSON boolean")
+    return value
+
+
+def _optional_string(data: dict[str, Any], field: str) -> str | None:
+    value = data.get(field)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise LLMError(f"{field} must be a string or null")
+    return value.strip() or None
+
+
+def _targets(context: dict[str, Any] | None) -> dict[str, set[int]]:
+    targets: dict[str, set[int]] = {}
+
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            fingerprint = value.get("fingerprint")
+            if isinstance(fingerprint, str) and fingerprint:
+                ids = targets.setdefault(fingerprint, set())
+                for field in ("message_id", "source_message_id", "target_message_id"):
+                    message_id = value.get(field)
+                    if type(message_id) is int and message_id > 0:
+                        ids.add(message_id)
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                visit(child)
+
+    visit(context)
+    return targets
+
+
+class LLMClient:
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 60.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.model = model
+        self.client = httpx.AsyncClient(timeout=timeout)
+        self.last_usage: dict[str, Any] = {}
+
+    async def close(self) -> None:
+        await self.client.aclose()
+
+    async def classify(self, text: str, context: dict[str, Any] | None = None) -> TradeIntent:
+        self.last_usage = {"skill_version": skill_version(), "model": self.model}
+        if not isinstance(text, str) or (context is not None and not isinstance(context, dict)):
+            raise LLMError("Message must be text and context must be an object")
+        if len(text) > MESSAGE_LIMIT:
+            raise LLMError("Message is too long for automatic processing; manual review required")
+        try:
+            request_context = compact_context(context)
+            original = json.dumps({"message": text, "context": context or {}}, ensure_ascii=False, allow_nan=False)
+            envelope = json.dumps({"message": text, "context": request_context}, ensure_ascii=False,
+                                  allow_nan=False, separators=(",", ":"))
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise LLMError("Context must be finite JSON data") from exc
+        self.last_usage.update(input_chars=len(SYSTEM_PROMPT) + len(envelope),
+                               original_context_chars=len(original), sent_context_chars=len(envelope))
+        payload = {
+            "model": self.model,
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": envelope},
+            ],
+        }
+        try:
+            response = await self.client.post(
+                f"{self.base_url}/chat/completions", json=payload,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+            )
+        except httpx.HTTPError as exc:
+            raise LLMError(f"LLM request failed: {exc.__class__.__name__}") from None
+        if response.status_code >= 400:
+            # Provider errors may echo credentials, message contents or request URLs.
+            raise LLMError(f"LLM HTTP {response.status_code}")
+        try:
+            response_data = response.json()
+            content = response_data["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise LLMError("LLM response format unexpected") from None
+        self._record_usage(response_data.get("usage"))
+        intent = self._to_intent(_extract_json(content), text, request_context)
+        if request_context.get("targets_truncated") and intent.is_trading:
+            from dataclasses import replace
+            intent = replace(intent, action="review", requires_review=True,
+                             reason="Too many candidate orders for a complete context")
+        return intent
+
+    def _record_usage(self, usage: Any) -> None:
+        if not isinstance(usage, dict):
+            return
+        for field in ("prompt_tokens", "completion_tokens", "total_tokens", "prompt_cache_hit_tokens"):
+            value = usage.get(field)
+            if type(value) is int and value >= 0:
+                self.last_usage[field] = value
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict):
+            value = details.get("cached_tokens")
+            if type(value) is int and value >= 0:
+                self.last_usage["cached_tokens"] = value
+
+    def _to_intent(self, data: dict[str, Any], raw: str, context: dict[str, Any] | None = None) -> TradeIntent:
+        if set(data) - _FIELDS:
+            raise LLMError("Unexpected model output field")
+        is_trading = _boolean(data, "is_trading")
+        review = _boolean(data, "requires_review")
+        move_to_entry = _boolean(data, "move_sl_to_entry")
+        action = _optional_string(data, "action") or "ignore"
+        if action not in _ACTIONS:
+            raise LLMError("Invalid trading action")
+        direction = _optional_string(data, "direction") or ""
+        if direction not in {"", "long", "short"}:
+            raise LLMError("Invalid direction")
+        contract = _optional_string(data, "contract") or ""
+        if contract and not re.fullmatch(r"[A-Z0-9]+(?:_)?USDT", contract):
+            raise LLMError("Invalid USDT contract")
+        order_type = _optional_string(data, "order_type")
+        if order_type not in {None, "market", "limit"}:
+            raise LLMError("Invalid order type")
+        numbers = {field: _number(data.get(field), field) for field in ("size", "price", "tp", "sl", "price_tolerance", "entry_min", "entry_max")}
+        percentages = {field: _number(data.get(field), field, maximum=100) for field in ("position_pct", "position_pct_max", "reduce_pct")}
+        confidence = _number(data.get("confidence", 0), "confidence", maximum=1)
+        leverage = data.get("leverage")
+        if leverage is not None and (type(leverage) is not int or leverage < 1):
+            raise LLMError("leverage must be a positive integer")
+        message_id = data.get("target_message_id")
+        if message_id is not None and (type(message_id) is not int or message_id < 1):
+            raise LLMError("target_message_id must be a positive integer")
+        targets = data.get("take_profits", [])
+        if targets is None:
+            targets = []
+        if not isinstance(targets, list) or any(value is None for value in targets):
+            raise LLMError("take_profits must be an array of positive JSON numbers")
+        take_profits = tuple(_number(value, "take_profits") for value in targets)
+        fingerprint = _optional_string(data, "target_fingerprint")
+        reason = _optional_string(data, "reason") or ""
+        allowed = _targets(context)
+        issues: list[str] = []
+        if fingerprint is not None and fingerprint not in allowed:
+            issues.append("Target fingerprint was not supplied in context")
+            fingerprint = None
+            message_id = None
+        if message_id is not None and (fingerprint is None or message_id not in allowed.get(fingerprint, set())):
+            issues.append("Target message ID does not identify the supplied trade")
+            message_id = None
+        if is_trading and action not in {"ignore", "review"}:
+            if not contract:
+                issues.append("Contract is missing")
+            if action == "open" and not direction:
+                issues.append("Opening direction is missing")
+            if action in {"add", "reduce", "close", "move_stop"} and fingerprint is None:
+                issues.append("Follow-up target is unresolved")
+            if action == "reduce" and numbers["size"] is None and percentages["reduce_pct"] is None:
+                issues.append("Reduction amount is missing")
+            if action == "move_stop" and numbers["sl"] is None and not move_to_entry:
+                issues.append("Stop destination is missing")
+            if order_type == "limit" and numbers["price"] is None:
+                issues.append("Limit price is missing")
+        lower, upper = numbers['entry_min'], numbers['entry_max']
+        if (lower is None) != (upper is None) or (lower is not None and lower > upper):
+            raise LLMError('Entry range must have ordered lower and upper bounds')
+        if is_trading and lower is not None and upper != lower:
+            issues.append('Entry range requires an explicit order-price plan; do not choose a price automatically')
+        minimum, maximum = percentages["position_pct"], percentages["position_pct_max"]
+        if minimum is not None and maximum is not None and minimum > maximum:
+            raise LLMError("Position percentage range is inverted")
+        if not is_trading:
+            action, review = "ignore", False
+        elif review or issues or action == "review":
+            action, review = "review", True
+            reason = "; ".join(filter(None, [reason, *issues]))
+        return TradeIntent(
+            is_trading=is_trading, action=action, contract=contract, direction=direction,
+            confidence=confidence or 0.0, leverage=leverage, order_type=order_type,
+            take_profits=take_profits, move_sl_to_entry=move_to_entry,
+            target_fingerprint=fingerprint, target_message_id=message_id,
+            requires_review=review, reason=reason, **numbers, **percentages,
+        )
