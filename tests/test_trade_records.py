@@ -39,7 +39,7 @@ def test_exact_sample_is_record_preview_not_an_exchange_order():
     assert result['sl'] == 58500
     assert result['take_profits'] == [60000, 61000, 62000]
     assert result['leverage'] == 100 and result['position_pct'] == 2
-    assert result['requires_review']
+    assert 'requires_review' not in result or result['requires_review'] is False
     assert extract_signal_preview('短线盈利自行减仓或推保护') is None
 
 
@@ -54,6 +54,42 @@ def test_signal_is_saved_without_trading_and_deduplicated(store):
     assert row['fill_status'] == 'not_submitted'
     assert row['filled_size'] is None and row['entry_order_id'] is None
     assert row['raw_text'] == SAMPLE and store.channel_trade_records('real') == []
+
+
+def test_only_unsubmitted_record_without_managed_trade_can_be_deleted(store):
+    record_channel_signal(store, 'demo', MESSAGE)
+    record_id = store.channel_trade_records('demo')[0]['id']
+    assert store.delete_unsubmitted_channel_trade_record('demo', record_id)
+    assert store.channel_trade_records('demo') == []
+    assert not record_channel_signal(store, 'demo', MESSAGE)
+
+    # A later distinct message may create a new record.
+    later = {**MESSAGE, 'message_id': MESSAGE['message_id'] + 1,
+             'sent_ts': MESSAGE['sent_ts'] + 60_000}
+    assert record_channel_signal(store, 'demo', later)
+    record_id = store.channel_trade_records('demo')[0]['id']
+    store.save_channel_trade_record('demo', later, {}, recognition_status='identified',
+        execution_status='pending', reason='submitted')
+    assert not store.delete_unsubmitted_channel_trade_record('demo', record_id)
+    assert len(store.channel_trade_records('demo')) == 1
+
+    failed = {**later, 'message_id': later['message_id'] + 1,
+              'sent_ts': later['sent_ts'] + 60_000}
+    store.save_channel_trade_record('demo', failed, {}, recognition_status='error',
+        execution_status='error', reason='明确执行失败')
+    failed_id = next(row['id'] for row in store.channel_trade_records('demo')
+                     if row['message_id'] == failed['message_id'])
+    assert store.delete_unsubmitted_channel_trade_record('demo', failed_id)
+    assert all(row['message_id'] != failed['message_id'] for row in store.channel_trade_records('demo'))
+
+
+def test_unsubmitted_record_with_managed_trade_cannot_be_deleted(store):
+    record_channel_signal(store, 'demo', MESSAGE)
+    record_id = store.channel_trade_records('demo')[0]['id']
+    store.save_managed_trade('demo', {'fingerprint': 'tg:-10077:7', 'chat_id': -10077,
+        'message_id': 7, 'contract': 'BTC_USDT', 'direction': 'long', 'status': 'pending'})
+    assert not store.delete_unsubmitted_channel_trade_record('demo', record_id)
+    assert len(store.channel_trade_records('demo')) == 1
 
 
 def test_template_reindex_does_not_overwrite_agent_identification(store):
@@ -89,6 +125,25 @@ def test_closed_position_keeps_original_entry_fill_history(store):
     assert row['execution_status'] == 'closed'
 
 
+def test_dashboard_deletes_only_unsubmitted_trade_records(tmp_path):
+    path = tmp_path / 'records.db'
+    with SignalStore(path) as store:
+        record_channel_signal(store, 'demo', MESSAGE)
+        second_message = {**MESSAGE, 'message_id': MESSAGE['message_id'] + 1}
+        record_channel_signal(store, 'demo', second_message)
+        store.save_channel_trade_record('demo', second_message, {},
+            recognition_status='identified', execution_status='pending', reason='submitted')
+        first_id, current_id = [row['id'] for row in store.channel_trade_records('demo')][::-1]
+    settings = Settings(database_path=path, trading_env='demo')
+    with TestClient(create_app(settings, workspace=tmp_path)) as client:
+        response = client.delete(f'/api/trade/records/{first_id}')
+        assert response.status_code == 200
+        assert [row['id'] for row in client.get('/api/trade/records').json()] == [current_id]
+        response = client.delete(f'/api/trade/records/{current_id}')
+        assert response.status_code == 409
+        assert len(client.get('/api/trade/records').json()) == 1
+
+
 def test_disabled_dashboard_shows_existing_message_without_gate_or_llm_calls(tmp_path):
     path = tmp_path / 'records.db'
     with SignalStore(path) as store:
@@ -108,13 +163,14 @@ def test_disabled_dashboard_shows_existing_message_without_gate_or_llm_calls(tmp
 
 
 @pytest.mark.asyncio
-async def test_entry_range_remains_review_even_if_model_picks_price():
+async def test_entry_range_is_preserved_without_guessing_single_order_price():
     client = LLMClient('https://example.test/v1', 'dummy', 'dummy')
     try:
         intent = client._to_intent({'is_trading': True, 'action': 'open', 'contract': 'BTC_USDT',
-            'direction': 'long', 'price': 59400, 'entry_min': 59000, 'entry_max': 59400,
+            'direction': 'long', 'entry_min': 59000, 'entry_max': 59400,
             'order_type': 'limit', 'confidence': 0.99}, SAMPLE)
-        assert intent.requires_review and intent.action == 'review'
+        assert not intent.requires_review and intent.action == 'open'
+        assert intent.price is None and intent.order_type is None
         assert intent.entry_min == 59000 and intent.entry_max == 59400
     finally:
         await client.close()

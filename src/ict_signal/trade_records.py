@@ -44,11 +44,14 @@ def extract_signal_preview(text: str) -> dict[str, Any] | None:
         'leverage': int(float(leverage[1])) if leverage and float(leverage[1]).is_integer() else None,
         'position_pct': min(float(pct[1]), float(pct[2] or pct[1])) if pct else None,
         'position_pct_max': max(float(pct[1]), float(pct[2] or pct[1])) if pct else None,
-        'requires_review': True,
     }
 
 
 def record_channel_signal(store: Any, env: str, message: dict) -> bool:
+    if store.message_was_cleared(message['chat_id'], message['message_id']):
+        return False
+    if store.deleted_channel_record(env, message['chat_id'], message['message_id']):
+        return False
     preview = extract_signal_preview(str(message.get('text') or ''))
     if preview is None:
         return False

@@ -30,6 +30,7 @@ from .trading import GateFuturesClient, TradingError, contract_name, symbol_name
 from .managed_execution import ManagedTradeExecutor
 from .llm import LLMClient
 from .autotrade import MessageTrader
+from .maintenance import MaintenanceError, clear_history, reset_database, reset_blockers
 
 
 UTC = timezone.utc
@@ -99,6 +100,22 @@ class ProcessController:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             return {"running": False, "pid": None, "started_at": None, "uptime_seconds": 0}
 
+    def assert_stopped(self) -> None:
+        """Maintenance must not interpret an access error as a stopped writer."""
+        pid = self._pid()
+        if pid is None:
+            if self.pid_path.exists():
+                raise MaintenanceError('扫描器 PID 文件无效或无法读取，无法确认后台已停止')
+            return
+        try:
+            process = psutil.Process(pid)
+            if process.is_running():
+                raise MaintenanceError('请先停止扫描器；无法在活动进程存在时重置数据库')
+        except psutil.NoSuchProcess:
+            return
+        except (psutil.AccessDenied, OSError) as exc:
+            raise MaintenanceError('无法确认扫描器已停止，拒绝重置') from exc
+
     def start(self) -> dict[str, Any]:
         with self._lock:
             current = self._process()
@@ -162,6 +179,7 @@ class DashboardData:
         self.trader: MessageTrader | None = None
         self._market_cache: tuple[float, dict[str, dict[str, Any]]] = (0, {})
         self._market_lock = asyncio.Lock()
+        self._maintenance_lock = asyncio.Lock()
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database, timeout=5)
@@ -316,6 +334,8 @@ class DashboardData:
             "env": settings.trading_env,
             "base_url": settings.trading_base_url,
             "key_configured": bool(settings.trading_api_key and settings.trading_api_secret),
+            "account_read_enabled": bool(settings.trading_api_key and settings.trading_api_secret),
+            "read_only": not settings.trading_enabled,
             "auto_trade_enabled": settings.auto_trade_enabled,
             "auto_trade_real_enabled": settings.auto_trade_real_enabled,
             "llm_configured": settings.llm_configured,
@@ -502,11 +522,12 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         listener = TelegramGroupListener(settings, store, root)
         data.listener = listener
         llm_client: LLMClient | None = None
-        if settings.trading_enabled:
+        if settings.trading_api_key and settings.trading_api_secret:
             data.trade_client = GateFuturesClient(
                 settings.trading_base_url,
                 settings.trading_api_key,
                 settings.trading_api_secret,
+                read_only=not settings.trading_enabled,
             )
         if settings.llm_configured:
             llm_client = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_model)
@@ -604,16 +625,117 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Unknown listener action")
         if data.listener is None:
             raise HTTPException(status_code=503, detail="监听器尚未初始化")
-        method = getattr(data.listener, action)
-        return await method()
+        async with data._maintenance_lock:
+            method = getattr(data.listener, action)
+            return await method()
+
+    # ------------------------------------------------------------- maintenance
+    def _maintenance_status() -> dict[str, Any]:
+        chat_id = data.tg_status().get('chat_id')
+        if chat_id is None and settings.tg_listen_chat.lstrip('-').isdigit():
+            chat_id = int(settings.tg_listen_chat)
+        blockers = []
+        if settings.trading_enabled or settings.auto_trade_enabled:
+            blockers.append('请先关闭 TRADING_ENABLED 和 AUTO_TRADE_ENABLED 并重启监控台')
+        clear_allowed = not blockers and chat_id is not None and data.store is not None
+        try:
+            data.process.assert_stopped()
+            scanner_running = False
+        except MaintenanceError as exc:
+            scanner_running = True
+            blockers.append(str(exc))
+        if data.store:
+            blockers.extend(reset_blockers(data.store.connection))
+        else:
+            blockers.append('数据库尚未初始化')
+        return {
+            'trading_enabled': settings.trading_enabled,
+            'auto_trade_enabled': settings.auto_trade_enabled,
+            'scanner_running': scanner_running,
+            'listener_running': bool(data.listener and data.listener.running),
+            'chat_id': chat_id,
+            'history_count': data.store.tg_message_count(chat_id) if data.store and chat_id is not None else 0,
+            'can_clear': clear_allowed,
+            'can_reset': not blockers,
+            'reset_blockers': blockers,
+        }
+
+    @app.get('/api/maintenance/status')
+    async def maintenance_status() -> dict[str, Any]:
+        return _maintenance_status()
+
+    async def _maintain(action: str, request: Request, payload: dict) -> dict[str, Any]:
+        host = request.client.host if request.client else ''
+        origin = request.headers.get('origin')
+        if host not in {'127.0.0.1', '::1', 'testclient'} or (origin and origin.rstrip('/') != str(request.base_url).rstrip('/')):
+            raise HTTPException(status_code=403, detail='数据清理仅允许本机同源操作')
+        phrase = '清空历史消息' if action == 'clear-history' else '重置数据库'
+        if payload.get('confirmation') != phrase:
+            raise HTTPException(status_code=400, detail=f'请输入完整确认文字：{phrase}')
+        async with data._maintenance_lock:
+            status = _maintenance_status()
+            if settings.trading_enabled or settings.auto_trade_enabled:
+                raise HTTPException(status_code=409, detail='请先关闭交易和自动跟单开关并重启监控台')
+            if data.store is None:
+                raise HTTPException(status_code=503, detail='数据库尚未初始化')
+            if action == 'reset' and not status['can_reset']:
+                raise HTTPException(status_code=409, detail='；'.join(status['reset_blockers']))
+            if action == 'clear-history' and not status['can_clear']:
+                raise HTTPException(status_code=409, detail='无法确认当前频道，未清空消息')
+            was_running = bool(data.listener and data.listener.running)
+            succeeded = False
+            result = {}
+            try:
+                if data.listener:
+                    await asyncio.wait_for(data.listener.stop(), timeout=15)
+                if data.trader:
+                    await data.trader.stop()
+                if action == 'reset':
+                    data.process.assert_stopped()
+                    result = reset_database(data.store)
+                    data._market_cache = (0, {})
+                else:
+                    result = clear_history(data.store, status['chat_id'])
+                if data.trader:
+                    data.trader._processed = data.trader._traded = 0
+                    data.trader._last_error = data.trader._last_intent = None
+                    data.trader._baseline_ms = int(time.time() * 1000)
+                succeeded = True
+            except asyncio.TimeoutError as exc:
+                raise HTTPException(status_code=409, detail='后台任务未能及时停止，未执行数据清理') from exc
+            except (MaintenanceError, sqlite3.Error, OSError) as exc:
+                LOGGER.warning('Data maintenance aborted: %s', type(exc).__name__)
+                raise HTTPException(status_code=409, detail='备份或安全检查失败，数据清理未完成；请检查日志和备份目录') from exc
+            finally:
+                if was_running and data.listener and (action == 'clear-history' or not succeeded):
+                    try:
+                        await data.listener.start()
+                    except Exception:
+                        LOGGER.exception('Listener restart failed after maintenance')
+            return {
+                'action': action, **result,
+                'listener_restarted': bool(data.listener and data.listener.running),
+                'message': '频道历史消息已清空，交易记录与防重记录保留' if action == 'clear-history'
+                           else '数据库业务数据已重置，监听器保持停止；配置与登录会话保留',
+            }
+
+    @app.post('/api/maintenance/clear-history')
+    async def maintenance_clear_history(request: Request, payload: dict = Body(...)) -> dict[str, Any]:
+        return await _maintain('clear-history', request, payload)
+
+    @app.post('/api/maintenance/reset')
+    async def maintenance_reset(request: Request, payload: dict = Body(...)) -> dict[str, Any]:
+        return await _maintain('reset', request, payload)
 
     # ------------------------------------------------------------- trading
     def _require_trade_client() -> GateFuturesClient:
         if data.trade_client is None:
-            raise HTTPException(status_code=503, detail="交易未启用或未配置 API Key")
+            raise HTTPException(status_code=503, detail="当前 Gate 环境未配置完整的 API Key/Secret")
         return data.trade_client
 
     async def _require_real_trade_confirmation(request: Request) -> None:
+        if not settings.trading_enabled:
+            raise HTTPException(status_code=403, detail='账户只读模式：交易开关关闭，禁止任何交易写操作')
         if settings.auto_trade_enabled:
             raise HTTPException(status_code=409, detail="Agent 自动交易开启时禁止手动写操作，请先停用自动交易并核对受管仓位")
         if settings.trading_env != "real":
@@ -805,11 +927,41 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         _audit("cancel_price_order", "", {"order_id": order_id}, order_id=order_id)
         return result
 
+    @app.get('/api/trade/range-mode')
+    async def trade_range_mode() -> dict[str, str]:
+        stored = data.store.get_runtime_setting('auto_trade_range_mode') if data.store else None
+        return {'mode': stored or settings.auto_trade_range_mode}
+
+    @app.post('/api/trade/range-mode')
+    async def set_trade_range_mode(payload: dict = Body(...)) -> dict[str, str]:
+        mode = str(payload.get('mode', '')).lower()
+        if mode not in {'first', 'midpoint', 'split_ends'}:
+            raise HTTPException(status_code=400, detail='无效的区间入场模式')
+        if data.store is None:
+            raise HTTPException(status_code=503, detail='数据库尚未初始化')
+        data.store.set_runtime_setting('auto_trade_range_mode', mode)
+        return {'mode': mode}
+
     @app.get("/api/trade/records")
     async def trade_records(limit: int = Query(100, ge=1, le=500)) -> list[dict[str, Any]]:
         if data.store is None:
             return []
         return data.store.channel_trade_records(settings.trading_env, limit)
+
+    @app.delete("/api/trade/records/{record_id}")
+    async def delete_trade_record(record_id: int) -> dict[str, Any]:
+        if data.store is None:
+            raise HTTPException(status_code=503, detail="交易记录尚未初始化")
+        deleted = data.store.delete_unsubmitted_channel_trade_record(
+            settings.trading_env,
+            record_id,
+        )
+        if not deleted:
+            raise HTTPException(
+                status_code=409,
+                detail="只能删除未提交或执行失败且没有受管订单的消息处理记录",
+            )
+        return {"ok": True, "id": record_id}
 
     @app.get("/api/trade/auto")
     async def trade_auto() -> dict[str, Any]:
@@ -847,8 +999,9 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         if action not in {"start", "stop", "restart"}:
             raise HTTPException(status_code=404, detail="Unknown scanner action")
         try:
-            method = getattr(data.process, action)
-            return await asyncio.to_thread(method)
+            async with data._maintenance_lock:
+                method = getattr(data.process, action)
+                return await asyncio.to_thread(method)
         except RuntimeError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 

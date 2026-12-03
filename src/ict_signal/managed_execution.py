@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from dataclasses import replace
 from decimal import Decimal, ROUND_DOWN, ROUND_CEILING, InvalidOperation
 from typing import Any, Awaitable, Callable
 
@@ -75,7 +76,7 @@ class ManagedTradeExecutor:
         return getattr(self.settings, name, default)
 
     def _scope(self, fingerprint: str, intent: TradeIntent) -> tuple[int, int] | None:
-        match = re.match(r"^tg:(-?\d+):(\d+)$", fingerprint)
+        match = re.match(r"^tg:(-?\d+):(\d+)(?::.*)?$", fingerprint)
         if match:
             return int(match.group(1)), int(match.group(2))
         if getattr(intent, "target_message_id", None) is not None:
@@ -228,7 +229,8 @@ class ManagedTradeExecutor:
                 # do not size from the upper bound.
                 account = await self._client_call("get_account")
                 available = _num(_row_value(account, "available", "available_balance", "available_margin", "balance", default=0), Decimal(0)) or Decimal(0)
-                price = _num(intent.price)
+                execution_price = _num(state.get('execution_price'), _num(intent.price))
+                price = execution_price
                 quanto = _num(_row_value(contract, "quanto_multiplier", default=1), Decimal(1)) or Decimal(1)
                 requested_leverage = _num(intent.leverage, Decimal(self._setting("auto_trade_leverage", 3))) or Decimal(1)
                 max_leverage = Decimal(str(self._setting("auto_trade_max_leverage", 100)))
@@ -257,6 +259,8 @@ class ManagedTradeExecutor:
     async def execute(self, fingerprint: str, intent: TradeIntent) -> dict:
         if not getattr(intent, "is_trading", False) or intent.action == "ignore":
             return {"status": "ignored"}
+        if getattr(self.settings, "auto_trade_enabled", False) is not True:
+            return {"status": "review", "reason": "自动交易开关未启用"}
         if not getattr(self.settings, "trading_enabled", False):
             return {"status": "review", "reason": "交易总开关未启用"}
         if self.env != getattr(self.settings, "trading_env", self.env):
@@ -280,8 +284,69 @@ class ManagedTradeExecutor:
 
     async def _open(self, fingerprint: str, intent: TradeIntent) -> dict:
         state = self._state_for(fingerprint, intent)
+        major_asset = intent.contract in {'BTC_USDT', 'ETH_USDT'}
+        if major_asset and intent.leverage is None:
+            intent = replace(intent, leverage=int(self._setting('auto_trade_default_major_leverage', 100)))
+        if major_asset and intent.position_pct is None and intent.size is None:
+            intent = replace(intent, position_pct=float(self._setting('auto_trade_default_major_position_pct', 5)))
+        if str(intent.order_type or '').lower() == 'market' and intent.price is not None and intent.price_tolerance is not None:
+            try:
+                quote = await self._client_call('get_ticker', state['contract'])
+                current = _num(_row_value(quote, 'last', 'mark_price', 'price'))
+                reference = _num(intent.price)
+                tolerance = _num(intent.price_tolerance)
+            except Exception as exc:
+                return self._review(state, f'无法读取市价参考价格: {type(exc).__name__}')
+            if current is None or reference is None or tolerance is None or abs(current - reference) > tolerance:
+                return self._review(state, '当前价格超出消息允许的价差范围，未追价')
+            intent = replace(intent, price=float(current))
+        range_orders: list[tuple[Decimal, int]] = []
+        range_mode = None
         if intent.entry_min is not None and intent.entry_max != intent.entry_min:
-            return self._review(state, '入场区间尚未指定单一委托价格或分批规则，仅记录，不自动下单')
+            lower, upper = _num(intent.entry_min), _num(intent.entry_max)
+            if lower is None or upper is None or lower >= upper:
+                return self._review(state, '区间上下界无效')
+            if intent.direction not in {'long', 'short'}:
+                return self._review(state, '区间入场缺少有效方向')
+            stop_check = _num(intent.sl)
+            if stop_check is None or (intent.direction == 'long' and stop_check >= lower) or (intent.direction == 'short' and stop_check <= upper):
+                return self._review(state, '止损价与区间入场方向不匹配')
+            targets = tuple(getattr(intent, 'take_profits', ()) or ())
+            first_target = _num(targets[0]) if targets else _num(intent.tp)
+            if first_target is not None and ((intent.direction == 'long' and first_target <= upper) or (intent.direction == 'short' and first_target >= lower)):
+                return self._review(state, '首级止盈价与区间入场方向不匹配')
+            if str(intent.order_type or '').lower() == 'market':
+                try:
+                    quote = await self._client_call('get_ticker', state['contract'])
+                except Exception as exc:
+                    return self._review(state, f'无法读取实时价格，市价入场未执行: {type(exc).__name__}')
+                current = _num(_row_value(quote, 'last', 'mark_price', 'price'))
+                if current is None:
+                    return self._review(state, '无法读取实时价格，市价入场未执行')
+                if (intent.direction == 'long' and current > upper) or (intent.direction == 'short' and current < lower):
+                    return self._review(state, '当前价格位于区间劣侧，未追价')
+                state['entry_min'] = float(lower)
+                state['entry_max'] = float(upper)
+                state['entry_order_type'] = 'market'
+                intent = replace(intent, price=float(current), order_type='market')
+                state['execution_price'] = float(current)
+            else:
+                mode = str(self.store.get_runtime_setting('auto_trade_range_mode') or self._setting('auto_trade_range_mode', 'first'))
+                range_mode = mode
+                if mode == 'first':
+                    entry_price = upper if intent.direction == 'long' else lower
+                    range_orders = [(entry_price, 1)]
+                elif mode == 'midpoint':
+                    range_orders = [((lower + upper) / Decimal(2), 1)]
+                elif mode == 'split_ends':
+                    range_orders = [(upper, 2), (lower, 2)] if intent.direction == 'long' else [(lower, 2), (upper, 2)]
+                else:
+                    return self._review(state, '未识别的区间入场模式')
+                intent = replace(intent, price=float(range_orders[0][0]), order_type='limit', requires_review=False)
+                state['entry_min'] = float(lower)
+                state['entry_max'] = float(upper)
+                state['entry_order_type'] = 'range_' + mode
+                state['execution_price'] = float(range_orders[0][0])
         if intent.direction not in {"long", "short"}:
             return self._review(state, "缺少有效方向")
         requested_leverage = int(intent.leverage or self._setting("auto_trade_leverage", 3))
@@ -296,7 +361,9 @@ class ManagedTradeExecutor:
         if intent.requires_review or intent.confidence < float(self._setting("auto_trade_min_confidence", 0.9)):
             return self._review(state, intent.reason or "置信度不足或模型要求人工复核")
         stop = _num(intent.sl)
-        entry_level = _num(intent.price)
+        entry_level = _num(intent.entry_min if intent.direction == 'long' and intent.entry_min is not None
+                           else intent.entry_max if intent.direction == 'short' and intent.entry_max is not None
+                           else intent.price)
         if intent.direction == "long" and stop >= entry_level:
             return self._review(state, "多单止损价必须低于入场价")
         if intent.direction == "short" and stop <= entry_level:
@@ -323,12 +390,29 @@ class ManagedTradeExecutor:
             ]
             if len(active) >= int(self._setting("auto_trade_max_positions", 1)):
                 return self._review(state, "托管持仓已达到最大同时持仓数")
-            size = await self._size(intent, contract_info or {})
+            sizing_intent = intent
+            if range_orders:
+                sizing_intent = replace(intent, position_pct_max=None)
+            size = await self._size(sizing_intent, contract_info or {})
         except Exception as exc:
             return self._review(state, f"无法计算合约数量: {exc}")
         if not size:
             return self._review(state, "无法得到合法的整数合约数量")
-        state["requested_size"] = size
+        state['price'] = float(intent.price) if intent.price is not None else None
+        if state.get('entry_min') is None and intent.entry_min is not None:
+            state['entry_min'] = float(intent.entry_min)
+        if state.get('entry_max') is None and intent.entry_max is not None:
+            state['entry_max'] = float(intent.entry_max)
+        if state.get('entry_order_type') is None:
+            state['entry_order_type'] = str(intent.order_type or 'limit')
+        state['requested_size'] = size
+        if range_orders:
+            state['entry_orders'] = [{'price': float(price), 'weight': weight,
+                                      'size': size if len(range_orders) == 1 else 0}
+                                     for price, weight in range_orders]
+            state['entry_order_type'] = 'range_' + str(range_mode or 'first')
+            state['entry_min'] = float(intent.entry_min)
+            state['entry_max'] = float(intent.entry_max)
         tps = tuple(getattr(intent, "take_profits", ()) or ())
         tp1 = _num(tps[0]) if tps else _num(intent.tp)
         state["tp1_price"] = float(tp1) if tp1 is not None else None
@@ -337,6 +421,37 @@ class ManagedTradeExecutor:
         self._save(state)  # durable pending before mutation
         leverage = requested_leverage
         key = f"{fingerprint}:open"
+        if range_orders:
+            submitted = []
+            for index, (price, weight) in enumerate(range_orders):
+                if len(range_orders) == 1:
+                    leg_size = size
+                elif index == 0:
+                    leg_size = (size + 1) // 2
+                else:
+                    leg_size = size // 2
+                if leg_size <= 0:
+                    return self._review(state, '区间分仓后张数不足，未提交挂单')
+                leg_key = f'{fingerprint}:open-leg:{index}'
+                state['entry_orders'][index]['size'] = leg_size
+                self._save(state)
+                result, order = await self._operation(
+                    leg_key, 'open', state['contract'], {'size': leg_size, 'price': float(price), 'direction': intent.direction},
+                    lambda p=price, n=leg_size: self._place_entry(state['contract'], _signed(intent.direction, n), replace(intent, price=float(p), order_type='limit'), leverage),
+                )
+                if result != 'success':
+                    state['status'] = 'unknown' if result == 'unknown' else 'review'
+                    state['state'] = result
+                    state['error'] = str(order)
+                    self._save(state)
+                    return {'status': state['status'], 'reason': state['error']}
+                order_id = str(_row_value(order, 'id', 'order_id', default=''))
+                state['entry_orders'][index]['order_id'] = order_id
+                submitted.append(order_id)
+                if index == 0:
+                    state['entry_order_id'] = order_id
+                self._save(state)
+            return {'status': 'pending', 'state': state}
         result, order = await self._operation(
             key, "open", state["contract"], {"size": size, "price": intent.price, "direction": intent.direction},
             lambda: self._place_entry(state["contract"], _signed(intent.direction, size), intent, leverage),
@@ -376,6 +491,9 @@ class ManagedTradeExecutor:
             return {"status": "review", "reason": "后续指令方向与托管目标不一致"}
         if state.get("status") not in {"open", "pending"}:
             return self._review(state, "托管目标当前状态不允许后续操作")
+        if state.get('entry_orders') and action in {'reduce','close'}:
+            if not await self._cancel_range_remainders(state):
+                return self._review(state, '区间剩余入场挂单撤销未确认，暂停减仓/平仓')
         if action == "move_stop":
             return await self._move_stop(state, intent, fingerprint)
         position = await self._live_position(state["contract"])
@@ -530,8 +648,82 @@ class ManagedTradeExecutor:
                 active.append(state)
         return active
 
+    async def _reconcile_range_entries(self, state: dict) -> None:
+        legs = state.get('entry_orders') or []
+        if not legs:
+            return
+        total_filled = 0
+        remaining: list[dict] = []
+        for leg in legs:
+            order_id = leg.get('order_id')
+            if not order_id:
+                remaining.append(leg)
+                continue
+            order = await self._client_call('get_order', str(order_id))
+            order_size = abs(_integer(_num(_row_value(order, 'size', default=leg.get('size', 0)), Decimal(0)) or Decimal(0)))
+            left = abs(_integer(_num(_row_value(order, 'left', 'remaining', default=order_size), Decimal(order_size)) or Decimal(order_size)))
+            filled = max(0, order_size-left)
+            leg['filled_size'] = filled
+            leg['left_size'] = left
+            leg['status'] = str(_row_value(order, 'status', default='unknown')).lower()
+            leg['fill_price'] = _row_value(order, 'fill_price')
+            total_filled += filled
+            if left and leg['status'] not in {'finished','cancelled','canceled','expired','failed'}:
+                remaining.append(leg)
+        state['entry_orders'] = legs
+        position = await self._live_position(state['contract'])
+        actual = abs(_integer(_num(_position_value(position, 'size', default=0), Decimal(0)) or Decimal(0))) if position is not None else 0
+        if actual != total_filled:
+            state['status']='review'; state['state']='review'
+            state['error']=f'区间订单成交汇总与账户持仓不一致: orders={total_filled}, position={actual}'
+            self._save(state)
+            return
+        if remaining:
+            state['filled_size']=actual
+            state['status']='pending' if actual == 0 else 'open'
+            state['state']='pending_entry' if actual == 0 else 'range_partial_open'
+            self._save(state)
+            return
+        state['filled_size']=actual
+        state['entry_filled_size']=actual
+        state['status']='open' if actual else 'closed'
+        state['state']='open' if actual else 'range_unfilled'
+        state['pending_order_id']=None
+        state['error']=None if actual else '所有区间挂单已结束且未成交'
+        if actual:
+            entry = _num(_position_value(position, 'entry_price','entry_price_avg','average_entry_price'))
+            if entry is None:
+                self._review(state,'区间挂单已成交但无法读取实际均价')
+                return
+            state['entry_price']=float(entry)
+            state['entry_order_id']=','.join(str(leg.get('order_id')) for leg in legs if leg.get('order_id'))
+            self._save(state)
+            await self._protect_actual(state)
+        else:
+            self._save(state)
+
+    async def _cancel_range_remainders(self, state: dict) -> bool:
+        ok = True
+        for leg in state.get('entry_orders') or []:
+            order_id = leg.get('order_id')
+            if not order_id or int(leg.get('left_size') or 0) <= 0:
+                continue
+            key=f"{state['fingerprint']}:cancel-entry-leg:{order_id}"
+            result,response=await self._operation(key,'cancel_order',state['contract'],{'order_id':str(order_id)},
+                lambda oid=str(order_id):self._client_call('cancel_order',oid))
+            if result!='success':
+                leg['cancel_status']=result; leg['cancel_error']=str(response); ok=False
+            else:
+                leg['left_size']=0; leg['status']='cancelled'; leg['cancel_status']='success'
+        state['entry_orders'] = state.get('entry_orders') or []
+        self._save(state)
+        return ok
+
     async def _reconcile_one(self, state: dict) -> None:
-        phase = state.get("state")
+        phase = state.get('state')
+        if state.get('entry_orders') and phase in {'pending_entry','range_partial_open'}:
+            await self._reconcile_range_entries(state)
+            return
         if phase in {"pending_entry", "pending_add", "pending_reduce"}:
             order_id = state.get("pending_order_id") or state.get("entry_order_id")
             if not order_id:

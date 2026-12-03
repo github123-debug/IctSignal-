@@ -22,6 +22,14 @@ class SignalStore:
     def _migrate(self) -> None:
         self.connection.executescript(
             """
+            CREATE TABLE IF NOT EXISTS maintenance_message_floors (
+                chat_id INTEGER PRIMARY KEY,
+                message_id INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS maintenance_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS runtime_state (
                 symbol TEXT PRIMARY KEY,
                 payload TEXT NOT NULL,
@@ -138,6 +146,13 @@ class SignalStore:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(env, chat_id, message_id)
             );
+            CREATE TABLE IF NOT EXISTS deleted_channel_trade_records (
+                env TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(env, chat_id, message_id)
+            );
             CREATE TABLE IF NOT EXISTS trade_operations (
                 env TEXT NOT NULL,
                 operation_key TEXT NOT NULL,
@@ -233,7 +248,15 @@ class SignalStore:
         params.append(limit)
         return self.connection.execute(query, params).fetchall()
 
+    def message_was_cleared(self, chat_id: int, message_id: int) -> bool:
+        row = self.connection.execute(
+            'SELECT message_id FROM maintenance_message_floors WHERE chat_id=?', (chat_id,)
+        ).fetchone()
+        return bool(row and message_id <= row['message_id'])
+
     def insert_tg_message(self, message: dict) -> bool:
+        if self.message_was_cleared(message['chat_id'], message['message_id']):
+            return False
         cursor = self.connection.execute(
             """
             INSERT OR IGNORE INTO tg_messages(
@@ -261,6 +284,8 @@ class SignalStore:
         return cursor.rowcount == 1
 
     def update_tg_message(self, message: dict) -> bool:
+        if self.message_was_cleared(message['chat_id'], message['message_id']):
+            return False
         cursor = self.connection.execute(
             """
             UPDATE tg_messages SET
@@ -342,6 +367,12 @@ class SignalStore:
             (key, value),
         )
         self.connection.commit()
+
+    def set_runtime_setting(self, key: str, value: str) -> None:
+        self.tg_set_state(f'runtime:{key}', value)
+
+    def get_runtime_setting(self, key: str) -> str | None:
+        return self.tg_get_state(f'runtime:{key}')
 
     def tg_get_state(self, key: str) -> str | None:
         row = self.connection.execute(
@@ -447,17 +478,29 @@ class SignalStore:
             "SELECT * FROM trade_log ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
 
+    def deleted_channel_record(self, env: str, chat_id: int, message_id: int) -> bool:
+        return bool(self.connection.execute(
+            'SELECT 1 FROM deleted_channel_trade_records WHERE env=? AND chat_id=? AND message_id=?',
+            (env, chat_id, message_id)).fetchone())
+
     def save_channel_trade_record(self, env: str, message: dict, payload: dict, *,
                                   recognition_status: str, execution_status: str,
                                   reason: str = '') -> None:
         from .trade_records import extract_signal_preview
         preview = extract_signal_preview(str(message.get('text') or '')) or {}
         payload = {**preview, **{key: value for key, value in payload.items() if value is not None}}
+        deleted = self.connection.execute(
+            "SELECT 1 FROM deleted_channel_trade_records WHERE env=? AND chat_id=? AND message_id=?",
+            (env, message['chat_id'], message['message_id']),
+        ).fetchone()
+        if deleted:
+            return
         self.connection.execute(
             """INSERT INTO channel_trade_records(env,chat_id,message_id,sent_ts,raw_text,
                 payload,recognition_status,execution_status,reason) VALUES (?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(env,chat_id,message_id) DO UPDATE SET
-                payload=excluded.payload, recognition_status=excluded.recognition_status,
+                payload=CASE WHEN excluded.payload='{}' THEN channel_trade_records.payload ELSE excluded.payload END,
+                recognition_status=excluded.recognition_status,
                 execution_status=excluded.execution_status, reason=excluded.reason
                 WHERE excluded.recognition_status <> 'pending_model'""",
             (env, message['chat_id'], message['message_id'], message['sent_ts'],
@@ -486,6 +529,34 @@ class SignalStore:
                                             json.loads(state['state']) if state else None))
         return results
 
+    def delete_unsubmitted_channel_trade_record(self, env: str, record_id: int) -> bool:
+        """Delete local processing records only before submission or after a definite failure."""
+        with self.connection:
+            row = self.connection.execute(
+                """SELECT chat_id, message_id FROM channel_trade_records
+                   WHERE env=? AND id=? AND execution_status IN ('not_submitted','error')""",
+                (env, record_id),
+            ).fetchone()
+            if row is None:
+                return False
+            managed = self.connection.execute(
+                """SELECT 1 FROM managed_trades
+                   WHERE env=? AND chat_id=? AND message_id=? LIMIT 1""",
+                (env, row["chat_id"], row["message_id"]),
+            ).fetchone()
+            if managed is not None:
+                return False
+            self.connection.execute(
+                """INSERT OR IGNORE INTO deleted_channel_trade_records(env,chat_id,message_id)
+                   VALUES (?,?,?)""",
+                (env, row["chat_id"], row["message_id"]),
+            )
+            self.connection.execute(
+                "DELETE FROM channel_trade_records WHERE env=? AND id=? AND execution_status IN ('not_submitted','error')",
+                (env, record_id),
+            )
+            return True
+
     def managed_trades(self, env: str, chat_id: int | None = None) -> list[dict]:
         query = "SELECT state FROM managed_trades WHERE env = ?"
         params: list = [env]
@@ -508,6 +579,8 @@ class SignalStore:
         self.connection.commit()
 
     def claim_agent_message(self, env: str, chat_id: int, message_id: int) -> bool:
+        if self.message_was_cleared(chat_id, message_id):
+            return False
         cursor = self.connection.execute(
             "INSERT OR IGNORE INTO agent_decisions(env, chat_id, message_id, status) "
             "VALUES (?, ?, ?, 'processing')", (env, chat_id, message_id),

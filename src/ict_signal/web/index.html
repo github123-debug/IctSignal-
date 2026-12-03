@@ -242,6 +242,9 @@
               </div>
               <div class="tg-status-actions">
                 <span class="quiet-value" id="tgCounts">累计 0 · 今日 0</span>
+                <button class="command-button is-danger" id="clearTgHistory" type="button" disabled title="清空当前频道的 Telegram 原始消息记录">
+                  <i data-lucide="trash-2"></i><span>清空本频道历史</span>
+                </button>
                 <button class="command-button" id="tgRestart" type="button">
                   <i data-lucide="rotate-cw"></i><span>重启监听</span>
                 </button>
@@ -266,77 +269,33 @@
           </section>
 
           <section class="view" id="view-trade" data-title="合约交易" data-label="交易">
-            <section class="table-section trade-record-section">
-              <div class="section-heading">
-                <div><span class="eyebrow">CHANNEL SIGNALS</span><h2>频道消息处理记录</h2></div>
-                <span class="quiet-value" id="tradeRecordCount">0 条</span>
-              </div>
-              <div class="table-wrap large-table trade-record-wrap">
-                <table>
-                  <thead><tr><th>时间 / 消息</th><th>合约 / 方向 / 动作</th><th>入场 / 类型</th><th>止损 / 止盈</th><th>杠杆 / 仓位</th><th>识别状态</th><th>执行 / 成交</th><th>请求 / 成交张数</th><th>订单 / 说明</th></tr></thead>
-                  <tbody id="tradeRecordsBody"></tbody>
-                </table>
-                <div class="empty-state" id="tradeRecordsEmpty"><i data-lucide="messages-square"></i><strong>尚无频道消息处理记录</strong></div>
+            <div class="trade-tabs" role="tablist" aria-label="合约交易内容">
+              <button class="trade-tab is-active" id="tradeTabRecords" role="tab" aria-selected="true" aria-controls="tradePanelRecords" data-trade-tab="records" type="button"><i data-lucide="messages-square"></i><span>频道消息处理记录</span></button>
+              <button class="trade-tab" id="tradeTabLog" role="tab" aria-selected="false" aria-controls="tradePanelLog" data-trade-tab="log" type="button"><i data-lucide="scroll-text"></i><span>交易日志</span></button>
+              <button class="trade-tab" id="tradeTabPositions" role="tab" aria-selected="false" aria-controls="tradePanelPositions" data-trade-tab="positions" type="button"><i data-lucide="briefcase-business"></i><span>交易持仓情况</span></button>
+            </div>
+            <section class="trade-tab-panel is-active" id="tradePanelRecords" role="tabpanel" aria-labelledby="tradeTabRecords" data-trade-panel="records">
+              <div class="section-heading"><div><span class="eyebrow">CHANNEL SIGNALS</span><h2>频道消息处理记录</h2></div><span class="quiet-value" id="tradeRecordCount">0 条</span></div>
+              <div class="view-toolbar range-entry-toolbar"><label class="range-mode-label" for="rangeEntryMode">区间入场模式</label><select id="rangeEntryMode"><option value="first">只进首仓</option><option value="midpoint">进中间仓</option><option value="split_ends">首尾各一半</option></select><span class="toolbar-count" id="rangeModeStatus">交易关闭</span></div>
+              <p class="range-entry-note">区间消息按选定价位挂限价；明确市价消息立即执行。关联减仓/平仓消息会先撤销未成交入场单。</p>
+              <div class="table-wrap large-table trade-record-wrap"><table>
+                <thead><tr><th>时间 / 消息</th><th>合约 / 方向 / 动作</th><th>入场 / 类型</th><th>止损 / 止盈</th><th>杠杆 / 仓位</th><th>识别状态</th><th>执行 / 成交</th><th>请求 / 成交张数</th><th>订单 / 说明</th><th>操作</th></tr></thead>
+                <tbody id="tradeRecordsBody"></tbody>
+              </table><div class="empty-state" id="tradeRecordsEmpty"><i data-lucide="messages-square"></i><strong>尚无频道消息处理记录</strong></div></div>
+            </section>
+            <section class="trade-tab-panel" id="tradePanelLog" role="tabpanel" aria-labelledby="tradeTabLog" data-trade-panel="log">
+              <div class="section-heading"><div><span class="eyebrow">AUDIT</span><h2>交易日志</h2></div></div>
+              <div class="table-wrap"><table><thead><tr><th>时间</th><th>环境</th><th>动作</th><th>合约</th><th>订单号</th><th>结果</th></tr></thead><tbody id="tradeLogBody"></tbody></table></div>
+            </section>
+            <section class="trade-tab-panel" id="tradePanelPositions" role="tabpanel" aria-labelledby="tradeTabPositions" data-trade-panel="positions">
+              <div class="trade-env" id="tradeEnvBanner"></div><div id="tradeAccountError" class="negative" role="alert"></div><div class="trade-account" id="tradeAccountStrip"></div>
+              <div class="view-toolbar"><button class="command-button is-primary" id="tradeNewOrder" type="button"><i data-lucide="plus"></i><span>下单</span></button><button class="command-button" id="tradeRefreshBtn" type="button"><i data-lucide="refresh-cw"></i><span>刷新</span></button><span class="toolbar-count" id="tradePollTime">--</span></div>
+              <div class="trade-auto" id="tradeAutoCard"></div><div class="trade-grid">
+                <section class="panel"><div class="section-heading"><div><span class="eyebrow">POSITIONS</span><h2>持仓</h2></div></div><div class="table-wrap"><table><thead><tr><th>合约</th><th>方向</th><th>张数</th><th>开仓价</th><th>标记价</th><th>强平价</th><th>杠杆</th><th>未实现盈亏</th><th>操作</th></tr></thead><tbody id="tradePositionsBody"></tbody></table></div></section>
+                <section class="panel"><div class="section-heading"><div><span class="eyebrow">OPEN ORDERS</span><h2>挂单</h2></div></div><div class="table-wrap"><table><thead><tr><th>合约</th><th>方向</th><th>张数</th><th>委托价</th><th>剩余</th><th>操作</th></tr></thead><tbody id="tradeOrdersBody"></tbody></table></div></section>
+                <section class="panel"><div class="section-heading"><div><span class="eyebrow">PRICE ORDERS</span><h2>止盈 / 止损</h2></div></div><div class="table-wrap"><table><thead><tr><th>合约</th><th>触发价</th><th>规则</th><th>张数</th><th>操作</th></tr></thead><tbody id="tradePriceOrdersBody"></tbody></table></div></section>
               </div>
             </section>
-            <div class="trade-env" id="tradeEnvBanner"></div>
-            <div class="trade-account" id="tradeAccountStrip"></div>
-            <div class="view-toolbar">
-              <button class="command-button is-primary" id="tradeNewOrder" type="button">
-                <i data-lucide="plus"></i><span>下单</span>
-              </button>
-              <button class="command-button" id="tradeRefreshBtn" type="button">
-                <i data-lucide="refresh-cw"></i><span>刷新</span>
-              </button>
-              <span class="toolbar-count" id="tradePollTime">--</span>
-            </div>
-            <div class="trade-auto" id="tradeAutoCard"></div>
-            <div class="trade-grid">
-              <section class="panel">
-                <div class="section-heading">
-                  <div><span class="eyebrow">POSITIONS</span><h2>持仓</h2></div>
-                </div>
-                <div class="table-wrap">
-                  <table>
-                    <thead><tr><th>合约</th><th>方向</th><th>张数</th><th>开仓价</th><th>标记价</th><th>强平价</th><th>杠杆</th><th>未实现盈亏</th><th>操作</th></tr></thead>
-                    <tbody id="tradePositionsBody"></tbody>
-                  </table>
-                </div>
-              </section>
-              <section class="panel">
-                <div class="section-heading">
-                  <div><span class="eyebrow">OPEN ORDERS</span><h2>挂单</h2></div>
-                </div>
-                <div class="table-wrap">
-                  <table>
-                    <thead><tr><th>合约</th><th>方向</th><th>张数</th><th>委托价</th><th>剩余</th><th>操作</th></tr></thead>
-                    <tbody id="tradeOrdersBody"></tbody>
-                  </table>
-                </div>
-              </section>
-              <section class="panel">
-                <div class="section-heading">
-                  <div><span class="eyebrow">PRICE ORDERS</span><h2>止盈 / 止损</h2></div>
-                </div>
-                <div class="table-wrap">
-                  <table>
-                    <thead><tr><th>合约</th><th>触发价</th><th>规则</th><th>张数</th><th>操作</th></tr></thead>
-                    <tbody id="tradePriceOrdersBody"></tbody>
-                  </table>
-                </div>
-              </section>
-            </div>
-            <div class="table-section">
-              <div class="section-heading">
-                <div><span class="eyebrow">AUDIT</span><h2>交易日志</h2></div>
-              </div>
-              <div class="table-wrap">
-                <table>
-                  <thead><tr><th>时间</th><th>环境</th><th>动作</th><th>合约</th><th>订单号</th><th>结果</th></tr></thead>
-                  <tbody id="tradeLogBody"></tbody>
-                </table>
-              </div>
-            </div>
           </section>
 
           <section class="view" id="view-logs" data-title="运行日志" data-label="日志">
@@ -361,6 +320,19 @@
               <span class="config-source"><i data-lucide="file-lock-2"></i> 敏感字段已隐藏</span>
             </div>
             <div class="config-grid" id="configGrid"></div>
+            <section class="data-maintenance" aria-labelledby="maintenanceTitle">
+              <div class="section-heading">
+                <div><span class="eyebrow">DATA MAINTENANCE</span><h2 id="maintenanceTitle">数据维护</h2></div>
+              </div>
+              <p class="maintenance-scope">数据库重置会清除本地业务记录并先创建备份。不会撤销或关闭 Gate 上已经提交的委托和持仓，也不会删除环境配置、API 密钥、Telegram 登录会话或日志文件。</p>
+              <div class="maintenance-status" id="maintenanceStatus" aria-live="polite">正在读取安全状态…</div>
+              <div class="maintenance-action">
+                <span>完整重置仅在交易、自动跟单和扫描器关闭，且没有未解决的托管委托时开放。</span>
+                <button class="command-button is-danger" id="resetDatabase" type="button" disabled>
+                  <i data-lucide="database"></i><span>重置数据库</span>
+                </button>
+              </div>
+            </section>
           </section>
         </main>
       </div>
@@ -402,6 +374,22 @@
         <div class="trade-submit-row">
           <button class="command-button" data-dialog-close type="button">取消</button>
           <button class="command-button is-primary" id="tradeSubmit" type="button">提交订单</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog class="detail-dialog maintenance-dialog" id="maintenanceDialog" aria-labelledby="maintenanceDialogTitle">
+      <div class="dialog-header">
+        <div><span class="eyebrow">IRREVERSIBLE DATA ACTION</span><h2 id="maintenanceDialogTitle">--</h2></div>
+        <button class="icon-button" data-dialog-close type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
+      </div>
+      <div class="dialog-body maintenance-dialog-body">
+        <p id="maintenanceDialogScope"></p>
+        <p class="maintenance-backup">执行前服务器会创建数据库备份。此操作不触碰 Gate 上的委托和仓位。</p>
+        <label class="trade-field"><span id="maintenancePhraseLabel">输入确认语</span><input id="maintenancePhrase" type="text" autocomplete="off" spellcheck="false"></label>
+        <div class="trade-submit-row">
+          <button class="command-button" data-dialog-close type="button">取消</button>
+          <button class="command-button is-danger" id="maintenanceExecute" type="button" disabled><i data-lucide="trash-2"></i><span>确认执行</span></button>
         </div>
       </div>
     </dialog>

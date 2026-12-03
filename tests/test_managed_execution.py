@@ -14,6 +14,7 @@ from ict_signal.managed_execution import ManagedTradeExecutor
 
 @dataclass
 class Settings:
+    auto_trade_enabled: bool = True
     trading_env: str = "demo"
     trading_enabled: bool = True
     auto_trade_size: float = 0
@@ -31,6 +32,7 @@ class FakeGate:
 
     def __init__(self):
         self.account = {"mode": "single", "available": "1000000"}
+        self.ticker = {'contract': 'ETH_USDT', 'last': '1610'}
         self.contract = {
             "name": "ETH_USDT",
             "quanto_multiplier": "1",
@@ -51,8 +53,12 @@ class FakeGate:
     async def get_account(self):
         return dict(self.account)
 
+    async def get_ticker(self, contract: str):
+        assert contract in {'ETH_USDT', 'BTC_USDT'}
+        return dict(self.ticker)
+
     async def get_contract(self, contract: str):
-        assert contract == "ETH_USDT"
+        assert contract in {'ETH_USDT', 'BTC_USDT'}
         return dict(self.contract)
 
     async def get_position(self, contract: str):
@@ -171,17 +177,20 @@ def open_intent(**overrides) -> TradeIntent:
 
 def test_sample_message_uses_lower_margin_percent_and_limit_is_pending(harness):
     executor, store, gate, _ = harness
-    result = asyncio.run(executor.execute("tg:-10077:10", open_intent()))
+    intent = TradeIntent(True, "open", "ETH_USDT", direction="long", entry_min=1600,
+        entry_max=1620, sl=1550, take_profits=(1800,), position_pct=1,
+        position_pct_max=5, leverage=10, confidence=.99)
+    result = asyncio.run(executor.execute("tg:-10077:10", intent))
     assert result["status"] == "pending"
     row = store.managed_trades("demo", -10077)[0]
-    assert row["requested_size"] == 61  # floor(1,000,000 * 1% * 10 / 1620)
-    assert row["price_tolerance"] == 3
+    assert row["requested_size"] == 61
+    assert row["entry_min"] == 1600 and row["entry_max"] == 1620
     entry = gate.orders[row["entry_order_id"]]
     assert entry["size"] == 61
-    assert entry["price"] == "1620"
+    assert entry["price"] == "1620.0"
     assert entry["tif"] == "gtc"
     assert row["status"] == "pending"
-    assert not gate.price_orders  # submitted GTC order is not a fill
+    assert not gate.price_orders
 
 
 def test_reconcile_protects_only_actual_fill_and_uses_actual_average(harness):

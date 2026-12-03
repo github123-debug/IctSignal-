@@ -86,10 +86,14 @@ class Settings:
     auto_trade_real_enabled: bool = False
     auto_trade_size: float = 0.0
     auto_trade_leverage: int = 3
+    auto_trade_default_major_leverage: int = 100
+    auto_trade_default_major_position_pct: float = 5.0
     auto_trade_tp_pct: float = 0.0
+    auto_trade_sl_pct: float = 0.0
     auto_trade_sl_pct: float = 0.0
     auto_trade_max_positions: int = 1
     auto_trade_size_mode: str = "message_margin"
+    auto_trade_range_mode: str = "first"  # first | midpoint | split_ends
     auto_trade_max_leverage: int = 100
     auto_trade_max_position_pct: float = 10.0
     auto_trade_min_confidence: float = 0.9
@@ -163,10 +167,13 @@ class Settings:
             auto_trade_real_enabled=_bool("AUTO_TRADE_REAL_ENABLED", False),
             auto_trade_size=_optional_float("AUTO_TRADE_SIZE", 0.0),
             auto_trade_leverage=_optional_int("AUTO_TRADE_LEVERAGE", 3),
+            auto_trade_default_major_leverage=_optional_int("AUTO_TRADE_DEFAULT_MAJOR_LEVERAGE", 100),
+            auto_trade_default_major_position_pct=_optional_float("AUTO_TRADE_DEFAULT_MAJOR_POSITION_PCT", 5.0),
             auto_trade_tp_pct=_optional_float("AUTO_TRADE_TP_PCT", 0.0),
             auto_trade_sl_pct=_optional_float("AUTO_TRADE_SL_PCT", 0.0),
             auto_trade_max_positions=_optional_int("AUTO_TRADE_MAX_POSITIONS", 1),
             auto_trade_size_mode=os.getenv("AUTO_TRADE_SIZE_MODE", "message_margin").strip(),
+            auto_trade_range_mode=os.getenv("AUTO_TRADE_RANGE_MODE", "first").strip().lower(),
             auto_trade_max_leverage=_optional_int("AUTO_TRADE_MAX_LEVERAGE", 100),
             auto_trade_max_position_pct=_optional_float("AUTO_TRADE_MAX_POSITION_PCT", 10.0),
             auto_trade_min_confidence=_optional_float("AUTO_TRADE_MIN_CONFIDENCE", 0.9),
@@ -252,7 +259,10 @@ class Settings:
             )
         if self.trading_env not in {"demo", "real"}:
             raise ValueError("TRADING_ENV must be 'demo' or 'real'")
-        if self.gate_demo_base_url != "https://fx-api-testnet.gateio.ws/api/v4":
+        if self.gate_demo_base_url not in {
+            "https://fx-api-testnet.gateio.ws/api/v4",
+            "https://api-testnet.gateapi.io/api/v4",
+        }:
             raise ValueError("GATE_DEMO_BASE_URL must use Gate TestNet")
         if self.gate_real_base_url != "https://api.gateio.ws/api/v4":
             raise ValueError("GATE_REAL_BASE_URL must use Gate production")
@@ -262,6 +272,12 @@ class Settings:
             )
         if self.auto_trade_size_mode not in {"message_margin", "fixed"}:
             raise ValueError("AUTO_TRADE_SIZE_MODE must be message_margin or fixed")
+        if self.auto_trade_range_mode not in {"first", "midpoint", "split_ends"}:
+            raise ValueError("AUTO_TRADE_RANGE_MODE must be first, midpoint or split_ends")
+        if not 1 <= self.auto_trade_default_major_leverage <= self.auto_trade_max_leverage:
+            raise ValueError("AUTO_TRADE_DEFAULT_MAJOR_LEVERAGE exceeds local leverage cap")
+        if not 0 < self.auto_trade_default_major_position_pct <= self.auto_trade_max_position_pct:
+            raise ValueError("AUTO_TRADE_DEFAULT_MAJOR_POSITION_PCT exceeds local margin cap")
         if not 1 <= self.auto_trade_max_leverage <= 100:
             raise ValueError("AUTO_TRADE_MAX_LEVERAGE must be between 1 and 100")
         if not 0 < self.auto_trade_max_position_pct <= 100:

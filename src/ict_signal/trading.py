@@ -76,7 +76,9 @@ class TradeIntent:
 class GateFuturesClient:
     """Authenticated Gate USDT perpetual futures client (demo/TestNet or real)."""
 
-    def __init__(self, base_url: str, api_key: str, api_secret: str, timeout: float = 15.0) -> None:
+    def __init__(self, base_url: str, api_key: str, api_secret: str, timeout: float = 15.0,
+                 *, read_only: bool = False) -> None:
+        self.read_only = read_only
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.api_secret = api_secret
@@ -115,6 +117,8 @@ class GateFuturesClient:
         retry: bool = False,
         extra_headers: dict[str, str] | None = None,
     ) -> Any:
+        if self.read_only and method.upper() != 'GET':
+            raise TradingError('账户只读模式：禁止下单、撤单或修改仓位')
         query = urlencode(sorted((params or {}).items()))
         path_query = path + (f"?{query}" if query else "")
         body = json.dumps(json_body, separators=(",", ":")) if json_body is not None else ""
@@ -143,6 +147,13 @@ class GateFuturesClient:
                         label = str(payload.get("label") or "")
                         message = str(payload.get("message") or "")
                     detail = f"{label}: {message}".strip(": ")
+                    for secret in (self.api_key, self.api_secret):
+                        if secret:
+                            detail = detail.replace(secret, '[hidden]')
+                    if label == 'INVALID_KEY':
+                        detail += '；请检查 Key 是否有效，以及是否属于当前模拟盘/真实盘环境'
+                    elif label in {'IP_FORBIDDEN', 'FORBIDDEN', 'READ_ONLY'}:
+                        detail += '；请检查 API 权限与 IP 白名单'
                     raise TradingError(
                         f"Gate rejected {method} {path} (HTTP {response.status_code}) {detail}".rstrip(),
                         unknown=method != "GET" and response.status_code >= 500,
@@ -171,6 +182,14 @@ class GateFuturesClient:
 
     async def get_position(self, contract: str) -> Any:
         return await self._request("GET", f"/futures/usdt/positions/{contract}", retry=True)
+
+    async def get_ticker(self, contract: str) -> Any:
+        rows = await self._request("GET", "/futures/usdt/tickers",
+                                   params={"contract": contract}, retry=True)
+        if isinstance(rows, list):
+            return next((row for row in rows if row.get("contract") == contract), None)
+        return rows if isinstance(rows, dict) else None
+
 
     async def get_contract(self, contract: str) -> Any:
         return await self._request("GET", f"/futures/usdt/contracts/{contract}", retry=True,

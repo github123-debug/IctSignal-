@@ -114,6 +114,16 @@ def _targets(context: dict[str, Any] | None) -> dict[str, set[int]]:
     return targets
 
 
+def _normalize_contract(value: str | None) -> str:
+    if value is None:
+        return ""
+    raw = value.strip().upper().replace("/", "").replace("-", "").replace("_", "")
+    base = raw[:-4] if raw.endswith("USDT") else raw
+    if not re.fullmatch(r"[A-Z0-9]{2,24}", base):
+        raise LLMError("Invalid USDT contract")
+    return f"{base}_USDT"
+
+
 class LLMClient:
     def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 60.0) -> None:
         self.base_url = base_url.rstrip("/")
@@ -196,9 +206,8 @@ class LLMClient:
         direction = _optional_string(data, "direction") or ""
         if direction not in {"", "long", "short"}:
             raise LLMError("Invalid direction")
-        contract = _optional_string(data, "contract") or ""
-        if contract and not re.fullmatch(r"[A-Z0-9]+(?:_)?USDT", contract):
-            raise LLMError("Invalid USDT contract")
+        contract_raw = _optional_string(data, "contract")
+        contract = _normalize_contract(contract_raw) if contract_raw else ""
         order_type = _optional_string(data, "order_type")
         if order_type not in {None, "market", "limit"}:
             raise LLMError("Invalid order type")
@@ -239,13 +248,15 @@ class LLMClient:
                 issues.append("Reduction amount is missing")
             if action == "move_stop" and numbers["sl"] is None and not move_to_entry:
                 issues.append("Stop destination is missing")
-            if order_type == "limit" and numbers["price"] is None:
+            if order_type == "limit" and numbers["price"] is None and numbers['entry_min'] is None:
                 issues.append("Limit price is missing")
         lower, upper = numbers['entry_min'], numbers['entry_max']
         if (lower is None) != (upper is None) or (lower is not None and lower > upper):
             raise LLMError('Entry range must have ordered lower and upper bounds')
         if is_trading and lower is not None and upper != lower:
-            issues.append('Entry range requires an explicit order-price plan; do not choose a price automatically')
+            pass
+        if is_trading and lower is not None and upper != lower:
+            order_type = None
         minimum, maximum = percentages["position_pct"], percentages["position_pct_max"]
         if minimum is not None and maximum is not None and minimum > maximum:
             raise LLMError("Position percentage range is inverted")

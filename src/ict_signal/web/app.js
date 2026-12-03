@@ -19,6 +19,11 @@ const appState = {
   tradeRecords: [],
   tradeLoading: false,
   tradeTimer: null,
+  maintenanceStatus: null,
+  maintenanceBusy: false,
+  maintenanceAction: null,
+  maintenanceDialogBusy: false,
+  dataGeneration: 0,
   contractFilter: "ALL",
   directionFilter: "ALL",
   logFilter: "ALL",
@@ -85,7 +90,7 @@ function initIcons(root = document) {
 
 async function api(path, options = {}) {
   const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
-  if (path.startsWith("/api/trade/") && options.method && options.method !== "GET" && appState.tradeStatus?.env === "real") {
+  if (path.startsWith("/api/trade/") && !path.startsWith("/api/trade/records/") && options.method && options.method !== "GET" && appState.tradeStatus?.env === "real") {
     if (!window.confirm("此操作将修改真实资金账户，确认执行？")) throw new Error("已取消真实交易操作");
     headers["X-Real-Trade-Confirm"] = "I CONFIRM REAL TRADING";
   }
@@ -464,14 +469,18 @@ function renderTgMessages() {
 }
 
 async function loadTg({ older = false } = {}) {
+  if (appState.maintenanceBusy) return;
+  const generation = appState.dataGeneration;
   const pageSize = 200;
   try {
     const status = await api("/api/tg/status");
+    if (generation !== appState.dataGeneration || appState.maintenanceBusy) return;
     appState.tgStatus = status;
     renderTgStatus();
     const last = appState.tgMessages[appState.tgMessages.length - 1];
     const suffix = older && last ? `&before_id=${last.message_id}` : "";
     const messages = await api(`/api/tg/messages?limit=${pageSize}${suffix}`);
+    if (generation !== appState.dataGeneration || appState.maintenanceBusy) return;
     const known = new Set(
       appState.tgMessages.map((message) => `${message.chat_id}:${message.message_id}`),
     );
@@ -494,7 +503,7 @@ function startTgPolling() {
   stopTgPolling();
   appState.tgTimer = setInterval(() => {
     const view = $("#view-tg");
-    if (!document.hidden && view && view.classList.contains("is-active")) {
+    if (!document.hidden && !appState.maintenanceBusy && view && view.classList.contains("is-active")) {
       loadTg();
     }
   }, 3000);
@@ -528,6 +537,7 @@ function tradeSide(size) {
 }
 
 function fmtMoney(value) {
+  if (value == null || value === "") return "--";
   const number = Number(value);
   if (!Number.isFinite(number)) return "--";
   return number.toLocaleString("zh-CN", { maximumFractionDigits: 4 });
@@ -578,6 +588,34 @@ function tradeRecordBadge(value, kind) {
   return `<span class="trade-record-status ${warning ? "is-warn" : ok ? "is-ok" : ""}">${escapeHTML(label)}</span>`;
 }
 
+function switchTradeTab(name) {
+  $$('[data-trade-tab]').forEach((button) => {
+    const active = button.dataset.tradeTab === name;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-selected", String(active));
+    button.tabIndex = active ? 0 : -1;
+  });
+  $$('[data-trade-panel]').forEach((panel) => {
+    const active = panel.dataset.tradePanel === name;
+    panel.classList.toggle("is-active", active);
+    panel.classList.toggle("is-hidden", !active);
+  });
+}
+
+async function deleteTradeRecord(recordId) {
+  if (!Number.isInteger(recordId) || !window.confirm("确定删除这条未提交的消息处理记录？Telegram 原始消息不会删除。")) return;
+  try {
+    await api(`/api/trade/records/${recordId}`, { method: "DELETE" });
+    appState.tradeRecords = (appState.tradeRecords || []).filter((record) => Number(record.id) !== recordId);
+    renderTradeRecords();
+    toast("未提交记录已删除");
+    await loadTrade();
+  } catch (error) {
+    toast(error.message, true);
+    await loadTrade();
+  }
+}
+
 function renderTradeRecords() {
   const body = $("#tradeRecordsBody");
   const empty = $("#tradeRecordsEmpty");
@@ -593,7 +631,11 @@ function renderTradeRecords() {
     const requested = record.requested_size == null ? "--" : escapeHTML(record.requested_size);
     const filled = record.filled_size == null ? "--" : escapeHTML(record.filled_size);
     const orderId = record.entry_order_id == null ? "--" : escapeHTML(record.entry_order_id);
-    const reason = record.reason ? `<span class="trade-record-reason">${escapeHTML(record.reason)}</span>` : "";
+    const canDelete = record.execution_status === "not_submitted" || record.execution_status === "error";
+    const deleteLabel = record.execution_status === "error" ? "删除执行失败记录" : "删除未提交记录";
+    const action = canDelete ? `<button class="icon-button trade-record-delete" data-record-id="${escapeHTML(record.id)}" type="button" title="${deleteLabel}" aria-label="${deleteLabel}"><i data-lucide="trash-2"></i></button>` : "--";
+    const reasonText = String(record.reason || "");
+    const reason = reasonText ? `<span class="trade-record-reason" title="${escapeHTML(reasonText)}">${escapeHTML(reasonText)}</span>` : "";
     const raw = rawText ? `<details class="trade-record-raw"><summary>原始消息</summary><pre>${escapeHTML(rawText)}</pre></details>` : "";
     return `<tr>
       <td><time>${escapeHTML(tradeRecordTime(record.sent_at))}</time><span class="trade-record-sub">${escapeHTML(messageId)} · ${escapeHTML(record.signal_code || "消息")}</span>${raw}</td>
@@ -605,25 +647,164 @@ function renderTradeRecords() {
       <td>${tradeRecordBadge(record.execution_status, "execution")}<span class="trade-record-sub">${tradeRecordBadge(record.fill_status, "fill")}</span></td>
       <td>${requested}<span class="trade-record-sub">${filled}</span></td>
       <td>${orderId}${reason}</td>
+      <td>${action}</td>
     </tr>`;
   }).join("");
   body.closest("table").classList.toggle("is-hidden", records.length === 0);
   empty.classList.toggle("is-hidden", records.length !== 0);
+  initIcons(body);
+}
+
+function renderMaintenanceStatus() {
+  const status = appState.maintenanceStatus;
+  const panel = $("#maintenanceStatus");
+  const clearButton = $("#clearTgHistory");
+  const resetButton = $("#resetDatabase");
+  if (!status) {
+    panel.className = "maintenance-status is-blocked";
+    panel.textContent = "无法读取服务器安全状态；清理操作已禁用。刷新页面或检查监控台连接。";
+    clearButton.disabled = true;
+    resetButton.disabled = true;
+    return;
+  }
+  const blockers = Array.isArray(status.reset_blockers) ? status.reset_blockers : [];
+  const runtime = [
+    `交易${status.trading_enabled ? "开启" : "关闭"}`,
+    `自动跟单${status.auto_trade_enabled ? "开启" : "关闭"}`,
+    `扫描器${status.scanner_running ? "运行中" : "已停止"}`,
+    `监听器${status.listener_running ? "运行中" : "已停止"}`,
+    `当前频道 ${status.chat_id == null ? "未设置" : status.chat_id}`,
+    `原始消息 ${Number(status.history_count) || 0} 条`,
+  ];
+  const blocked = blockers.length > 0;
+  panel.className = `maintenance-status ${blocked ? "is-blocked" : "is-ready"}`;
+  panel.innerHTML = `<strong>${blocked ? "完整重置暂不可用" : "安全状态已读取"}</strong><span>${escapeHTML(runtime.join(" · "))}</span>${blocked ? `<ul>${blockers.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>` : ""}`;
+  clearButton.disabled = appState.maintenanceBusy || !status.can_clear || status.chat_id == null;
+  resetButton.disabled = appState.maintenanceBusy || !status.can_reset || blocked;
+}
+
+async function loadMaintenanceStatus() {
+  try {
+    appState.maintenanceStatus = await api("/api/maintenance/status");
+  } catch (error) {
+    appState.maintenanceStatus = null;
+    console.warn("维护状态暂不可用", error);
+  }
+  renderMaintenanceStatus();
+}
+
+async function openMaintenanceDialog(action) {
+  if (appState.maintenanceBusy) return;
+  await loadMaintenanceStatus();
+  if (!appState.maintenanceStatus) {
+    toast("无法读取服务器安全状态，维护操作已禁用", true);
+    return;
+  }
+  const status = appState.maintenanceStatus;
+  if (action === "clear" && (!status.can_clear || status.chat_id == null)) {
+    toast("服务器当前不允许清空本频道历史", true);
+    return;
+  }
+  const blockers = Array.isArray(status.reset_blockers) ? status.reset_blockers : [];
+  if (action === "reset" && (!status.can_reset || blockers.length)) {
+    toast(blockers.join("；") || "服务器当前不允许重置数据库", true);
+    return;
+  }
+  appState.maintenanceAction = action;
+  const clear = action === "clear";
+  $("#maintenanceDialogTitle").textContent = clear ? "清空本频道历史消息" : "重置本地数据库";
+  $("#maintenanceDialogScope").textContent = clear
+    ? `将清除频道 ${status.chat_id} 的原始 Telegram 消息，共 ${Number(status.history_count) || 0} 条。保留 Agent 交易记录、订单审计与防重记录。`
+    : "将清除本地业务数据库，包括频道原始消息、Agent 识别记录、交易记录及策略状态。仅允许在后端确认扫描器/交易全部停止且无未解决订单时执行。";
+  $("#maintenancePhraseLabel").textContent = `输入「${clear ? "清空历史消息" : "重置数据库"}」以继续`;
+  $("#maintenancePhrase").value = "";
+  $("#maintenanceExecute").disabled = true;
+  $("#maintenanceExecute").querySelector("span").textContent = clear ? "清空本频道历史" : "重置数据库";
+  $("#maintenanceDialog").showModal();
+}
+
+function updateMaintenanceConfirmation() {
+  const action = appState.maintenanceAction;
+  const required = action === "clear" ? "清空历史消息" : action === "reset" ? "重置数据库" : "";
+  const status = appState.maintenanceStatus;
+  const blockers = Array.isArray(status?.reset_blockers) ? status.reset_blockers : [];
+  const allowed = action === "clear"
+    ? Boolean(status?.can_clear && status.chat_id != null)
+    : Boolean(status?.can_reset && blockers.length === 0);
+  $("#maintenanceExecute").disabled = appState.maintenanceBusy || !allowed || $("#maintenancePhrase").value !== required;
+}
+
+async function executeMaintenance() {
+  if (appState.maintenanceBusy || !appState.maintenanceAction) return;
+  const action = appState.maintenanceAction;
+  const phrase = action === "clear" ? "清空历史消息" : "重置数据库";
+  if ($("#maintenancePhrase").value !== phrase) return;
+  const button = $("#maintenanceExecute");
+  appState.maintenanceBusy = true;
+  appState.dataGeneration += 1;
+  button.disabled = true;
+  button.classList.add("is-spinning");
+  renderMaintenanceStatus();
+  try {
+    const fresh = await api("/api/maintenance/status");
+    appState.maintenanceStatus = fresh;
+    const blockers = Array.isArray(fresh.reset_blockers) ? fresh.reset_blockers : [];
+    if ((action === "clear" && (!fresh.can_clear || fresh.chat_id == null))
+        || (action === "reset" && (!fresh.can_reset || blockers.length))) {
+      throw new Error(blockers.length ? blockers.join("；") : "服务器安全条件已变化，操作未执行");
+    }
+    const response = await api(action === "clear" ? "/api/maintenance/clear-history" : "/api/maintenance/reset", {
+      method: "POST",
+      body: JSON.stringify({ confirmation: phrase }),
+    });
+    appState.tgMessages = [];
+    appState.tgHasMore = false;
+    appState.tradeRecords = [];
+    appState.tradeAuto = null;
+    if (action === "reset") {
+      appState.tradeLog = [];
+      appState.tradePositions = [];
+      appState.tradeOrders = [];
+      appState.tradePriceOrders = [];
+      appState.signals = [];
+      appState.states = [];
+      appState.overview = null;
+    }
+    $("#maintenanceDialog").close();
+    toast(response.message || (action === "clear" ? "本频道消息历史已清理" : "本地业务数据库已重置"));
+    if (response.backup_file) toast(`备份：${response.backup_file}`);
+    if (response.listener_restarted === false && action === "clear") {
+      toast("清理完成；监听器未自动恢复，请在群消息页重启监听", true);
+    }
+  } catch (error) {
+    toast(error.message || "维护操作失败，数据未确认清理", true);
+  } finally {
+    appState.maintenanceBusy = false;
+    button.classList.remove("is-spinning");
+    appState.maintenanceAction = null;
+    await loadMaintenanceStatus();
+    if (appState.tgStatus) await loadTg();
+    await loadTrade();
+    if (action === "reset" || !appState.overview) await refreshAll();
+  }
 }
 
 function renderTradeEnv() {
   const status = appState.tradeStatus;
   const banner = $("#tradeEnvBanner");
   if (!status) { banner.innerHTML = ""; return; }
-  if (!status.enabled) {
-    banner.className = "trade-env is-off";
-    banner.textContent = "交易未启用：请在 .env 配置 TRADING_ENABLED 与对应环境的 API Key 后重启监控台";
-    return;
-  }
   const real = status.env === "real";
   banner.className = `trade-env ${real ? "is-real" : "is-demo"}`;
-  banner.textContent = `${real ? "⚠ 真实资金环境" : "模拟环境（TestNet）"} · ${status.base_url}`;
+  const mode = status.enabled ? "交易写操作已开启" : status.key_configured ? "账户只读 · 交易关闭" : "未配置账户凭据 · 交易关闭";
+  banner.textContent = `${real ? "真实资金环境" : "模拟环境（TestNet）"} · ${mode} · ${status.base_url}`;
   $("#tradeRealConfirm").classList.toggle("is-hidden", !real);
+  setTradeWriteControls();
+}
+
+function setTradeWriteControls() {
+  const disabled = !appState.tradeStatus?.enabled || appState.tradeStatus?.auto_trade_enabled;
+  [$("#tradeNewOrder"), $("#tradeSubmit"), ...$$("[data-trade-add], [data-trade-close], [data-trade-tp], [data-trade-cancel], [data-trade-cancel-price]")]
+    .filter(Boolean).forEach((button) => { button.disabled = Boolean(disabled); });
 }
 
 function renderTradeAccount() {
@@ -631,8 +812,8 @@ function renderTradeAccount() {
   const strip = $("#tradeAccountStrip");
   if (!account) { strip.innerHTML = ""; return; }
   const cells = [
-    ["总额", account.total],
-    ["可用", account.available],
+    ["合约余额（USDT）", account.total],
+    ["可用余额（USDT）", account.available],
     ["未实现盈亏", account.unrealised_pnl],
     ["持仓保证金", account.position_margin],
     ["委托保证金", account.order_margin],
@@ -716,12 +897,14 @@ function renderTradeLog() {
 }
 
 async function loadTrade() {
-  if (appState.tradeLoading) return;
+  if (appState.tradeLoading || appState.maintenanceBusy) return;
+  const generation = appState.dataGeneration;
   appState.tradeLoading = true;
   let recordsLoaded = false;
   try {
     try {
       const records = await api("/api/trade/records?limit=100");
+      if (generation !== appState.dataGeneration || appState.maintenanceBusy) return;
       appState.tradeRecords = Array.isArray(records) ? records : [];
       recordsLoaded = true;
       renderTradeRecords();
@@ -741,7 +924,11 @@ async function loadTrade() {
       toast(error.message, true);
       return;
     }
-    if (!status.enabled) return;
+    if (!status.enabled && !status.account_read_enabled && !status.key_configured) {
+      appState.tradeAccount = null;
+      renderTradeAccount();
+      return;
+    }
 
     const endpoints = [
       ["tradeAccount", "/api/trade/account", null],
@@ -752,21 +939,28 @@ async function loadTrade() {
       ["tradeLog", "/api/trade/log?limit=100", []],
     ];
     const settled = await Promise.allSettled(endpoints.map(([, path]) => api(path)));
+    if (generation !== appState.dataGeneration || appState.maintenanceBusy) return;
     let privateRequestFailed = false;
     settled.forEach((result, index) => {
-      const [key] = endpoints[index];
+      const [key, , empty] = endpoints[index];
       if (result.status === "fulfilled") {
         appState[key] = result.value;
       } else {
+        appState[key] = empty;
         privateRequestFailed = true;
       }
     });
-    if (appState.tradeAccount) renderTradeAccount();
+    renderTradeAccount();
+    const accountReadErrors = settled.slice(0, 4).filter((result) => result.status === "rejected")
+      .map((result) => result.reason?.message || "账户数据读取失败");
+    $("#tradeAccountError").textContent = [...new Set(accountReadErrors)].join("；");
+    if (appState.tradePositions) appState.tradePositions = appState.tradePositions.filter((position) => Number(position.size) !== 0);
     if (appState.tradePositions) renderTradePositions();
     if (appState.tradeOrders) renderTradeOrders();
     if (appState.tradePriceOrders) renderTradePriceOrders();
     if (appState.tradeAuto) renderTradeAuto();
     if (appState.tradeLog) renderTradeLog();
+    setTradeWriteControls();
     if (privateRequestFailed) {
       $("#tradePollTime").textContent = `部分账户数据暂不可用 · ${formatTime(new Date().toISOString())}`;
     } else {
@@ -989,6 +1183,7 @@ function switchView(name, updateHash = true) {
   if (updateHash) history.replaceState(null, "", `#${name}`);
   if (name === "logs") loadLogs();
   if (name === "tg") {
+    loadMaintenanceStatus();
     loadTg();
     startTgPolling();
   } else {
@@ -999,6 +1194,7 @@ function switchView(name, updateHash = true) {
   } else {
     stopTradePolling();
   }
+  if (name === "config") loadMaintenanceStatus();
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
@@ -1046,7 +1242,12 @@ function bindSegmented(containerSelector, stateKey, render) {
 }
 
 function initEvents() {
-  $$(".nav-item").forEach((button) => button.addEventListener("click", () => switchView(button.dataset.view)));
+  $$('.nav-item').forEach((button) => button.addEventListener("click", () => switchView(button.dataset.view)));
+  $$('[data-trade-tab]').forEach((button) => button.addEventListener("click", () => switchTradeTab(button.dataset.tradeTab)));
+  $("#tradeRecordsBody").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-record-id]");
+    if (button) deleteTradeRecord(Number(button.dataset.recordId));
+  });
   $$('[data-view-jump]').forEach((button) => button.addEventListener("click", () => switchView(button.dataset.viewJump)));
   $("#refreshButton").addEventListener("click", () => refreshAll(true));
   $("#refreshLogs").addEventListener("click", loadLogs);
@@ -1058,8 +1259,27 @@ function initEvents() {
   $("#testTelegram").addEventListener("click", testTelegram);
   $("#tgSearch").addEventListener("input", renderTgMessages);
   $("#tgRestart").addEventListener("click", restartTgListener);
+  $("#clearTgHistory").addEventListener("click", () => openMaintenanceDialog("clear"));
+  $("#resetDatabase").addEventListener("click", () => openMaintenanceDialog("reset"));
+  $("#maintenancePhrase").addEventListener("input", updateMaintenanceConfirmation);
+  $("#maintenanceExecute").addEventListener("click", executeMaintenance);
+  $("#maintenanceDialog").addEventListener("close", () => {
+    appState.maintenanceAction = null;
+    $("#maintenancePhrase").value = "";
+    updateMaintenanceConfirmation();
+  });
   $("#tgLoadMore").addEventListener("click", () => loadTg({ older: true }));
-  $("#tradeNewOrder").addEventListener("click", openTradeOrderDialog);
+  const modeSelect = $("#rangeEntryMode");
+  const modeStatus = $("#rangeModeStatus");
+  if (modeSelect) {
+    const saved = localStorage.getItem("ict-range-entry-mode") || "first";
+    modeSelect.value = saved;
+    modeSelect.addEventListener("change", () => {
+      localStorage.setItem("ict-range-entry-mode", modeSelect.value);
+      if (modeStatus) modeStatus.textContent = `本地选择：${modeSelect.options[modeSelect.selectedIndex].text}`;
+    });
+    if (modeStatus) modeStatus.textContent = `本地选择：${modeSelect.options[modeSelect.selectedIndex].text}`;
+  }
   $("#tradeRefreshBtn").addEventListener("click", loadTrade);
   $("#tradeSubmit").addEventListener("click", submitTradeOrder);
   $("#tradePositionsBody").addEventListener("click", (event) => {
