@@ -17,6 +17,13 @@ const appState = {
   tradeAuto: null,
   tradeLog: [],
   tradeRecords: [],
+  tradeRecordsPage: 1,
+  tradeRecordsPageSize: 20,
+  tradeRecordsTotal: 0,
+  tradeRecordsSelected: new Set(),
+  tradeRecordsLoading: false,
+  tradeRecordsDeleting: false,
+  tradeRecordsRequest: 0,
   tradeLoading: false,
   tradeTimer: null,
   maintenanceStatus: null,
@@ -63,11 +70,14 @@ const configLabels = {
   tg_chat: "监听群组",
   tg_api_configured: "TG API 凭据",
   tg_session_configured: "TG 登录会话",
-  tg_backfill_limit: "回填条数",
   tg_proxy_configured: "TG 代理",
   trading_enabled: "交易开关",
   trading_env: "交易环境",
   trading_api_configured: "交易 API 凭据",
+  auto_trade_size_mode: "跟单仓位模式",
+  auto_trade_leverage: "默认跟单杠杆",
+  auto_trade_default_margin_usdt: "缺少仓位时默认保证金",
+  auto_trade_max_leverage: "最大跟单杠杆",
   llm_configured: "LLM 凭据",
   auto_trade_enabled: "自动跟单",
 };
@@ -364,11 +374,12 @@ function configValue(key, value) {
   if (key === "trading_env") return { text: value === "real" ? "真实" : "模拟", className: value === "real" ? "is-warn" : "is-ok" };
   if (key === "universe") return { text: Array.isArray(value) ? value.join(", ") : "自动选择", className: "" };
   if (key === "min_quote_volume_usdt") return { text: `${formatCompact(value)} USDT`, className: "" };
+  if (key === "auto_trade_default_margin_usdt") return { text: `${fmtMoney(value)} USDT`, className: "" };
+  if (key === "auto_trade_leverage") return { text: `${value}x`, className: "" };
   if (["poll_seconds"].includes(key)) return { text: `${value} 秒`, className: "" };
   if (["fvg_max_age_hours"].includes(key)) return { text: `${value} 小时`, className: "" };
   if (["bos_timeout_bars_15m", "entry_timeout_bars_15m", "cooldown_bars_15m"].includes(key)) return { text: `${value} 根 15M`, className: "" };
   if (key === "liquidity_tolerance_pct") return { text: `${(Number(value) * 100).toFixed(3)}%`, className: "" };
-  if (key === "tg_backfill_limit") return { text: `${value} 条`, className: "" };
   return { text: String(value ?? "--"), className: "" };
 }
 
@@ -575,7 +586,7 @@ function tradeRecordBadge(value, kind) {
     },
     execution: {
       not_submitted: "未提交", disabled: "已关闭", pending: "待成交", open: "持仓中",
-      closed: "已平仓", review: "待核对", unknown: "结果未知", error: "执行失败",
+      closed: "已平仓", cancelled: "入场单已取消", review: "待核对", unknown: "结果未知", error: "执行失败",
     },
     fill: {
       not_submitted: "未提交", unfilled: "未成交", partial: "部分成交", filled: "已成交", unknown: "未知",
@@ -592,6 +603,7 @@ function switchTradeTab(name) {
   $$('[data-trade-tab]').forEach((button) => {
     const active = button.dataset.tradeTab === name;
     button.classList.toggle("is-active", active);
+    button.classList.toggle("active", active);
     button.setAttribute("aria-selected", String(active));
     button.tabIndex = active ? 0 : -1;
   });
@@ -602,25 +614,149 @@ function switchTradeTab(name) {
   });
 }
 
-async function deleteTradeRecord(recordId) {
-  if (!Number.isInteger(recordId) || !window.confirm("确定删除这条未提交的消息处理记录？Telegram 原始消息不会删除。")) return;
+function updateTradeRecordControls() {
+  const busy = appState.tradeRecordsLoading || appState.tradeRecordsDeleting || appState.maintenanceBusy;
+  const eligible = appState.tradeRecords.filter((record) => record.can_delete);
+  const selected = eligible.filter((record) => appState.tradeRecordsSelected.has(Number(record.id))).length;
+  const selectAll = $("#tradeRecordsSelectAll");
+  selectAll.checked = eligible.length > 0 && selected === eligible.length;
+  selectAll.indeterminate = selected > 0 && selected < eligible.length;
+  selectAll.disabled = busy || eligible.length === 0;
+  $("#tradeRecordsSelectionCount").textContent = `已选 ${appState.tradeRecordsSelected.size} 条`;
+  $("#tradeRecordsBatchDelete").disabled = busy || appState.tradeRecordsSelected.size === 0;
+  $("#tradeRecordsClearSelection").disabled = busy || appState.tradeRecordsSelected.size === 0;
+  const pages = Math.max(1, Math.ceil(appState.tradeRecordsTotal / appState.tradeRecordsPageSize));
+  const page = appState.tradeRecordsPage;
+  const start = appState.tradeRecordsTotal ? (page - 1) * appState.tradeRecordsPageSize + 1 : 0;
+  const end = Math.min(page * appState.tradeRecordsPageSize, appState.tradeRecordsTotal);
+  $("#tradeRecordsPageSummary").textContent = `${start}–${end} 条，共 ${appState.tradeRecordsTotal} 条`;
+  $("#tradeRecordsPageCount").textContent = String(pages);
+  const pageInput = $("#tradeRecordsPage");
+  pageInput.value = String(page);
+  pageInput.max = String(pages);
+  pageInput.disabled = busy || pages === 1;
+  $("#tradeRecordsPageSize").value = String(appState.tradeRecordsPageSize);
+  $("#tradeRecordsPageSize").disabled = busy;
+  const visiblePages = new Set([1, pages]);
+  for (let value = Math.max(1, page - 2); value <= Math.min(pages, page + 2); value += 1) visiblePages.add(value);
+  const pageNumbers = [...visiblePages].sort((left, right) => left - right);
+  const pageItems = [
+    `<li class="page-item is-edge"><button class="page-link" id="tradeRecordsPrev" type="button" aria-label="上一页" title="上一页"${busy || page <= 1 ? " disabled" : ""}><i data-lucide="chevron-left"></i></button></li>`,
+  ];
+  let previous = 0;
+  pageNumbers.forEach((value) => {
+    if (previous && value - previous > 1) {
+      pageItems.push('<li class="page-item disabled page-ellipsis"><span class="page-link" aria-hidden="true">…</span></li>');
+    }
+    const classes = ["page-item"];
+    if (value === page) classes.push("active");
+    if (value === 1 || value === pages) classes.push("is-edge");
+    if (Math.abs(value - page) <= 1) classes.push("is-near");
+    pageItems.push(`<li class="${classes.join(" ")}"><button class="page-link" type="button" data-record-page="${value}"${value === page ? ' aria-current="page"' : ""} aria-label="第 ${value} 页">${value}</button></li>`);
+    previous = value;
+  });
+  pageItems.push(`<li class="page-item is-edge"><button class="page-link" id="tradeRecordsNext" type="button" aria-label="下一页" title="下一页"${busy || page >= pages ? " disabled" : ""}><i data-lucide="chevron-right"></i></button></li>`);
+  $("#tradeRecordsPages").innerHTML = pageItems.join("");
+  $$("[data-record-page]", $("#tradeRecordsPages")).forEach((button) => {
+    button.disabled = busy || Number(button.dataset.recordPage) === page;
+  });
+  $$("[data-record-select], .trade-record-delete", $("#tradeRecordsBody")).forEach((control) => {
+    control.disabled = busy || control.dataset.deletable !== "true";
+  });
+  initIcons($("#tradeRecordsPages"));
+}
+
+function selectTradeRecords(ids, checked) {
+  if (appState.tradeRecordsLoading || appState.tradeRecordsDeleting || appState.maintenanceBusy) return;
+  const selected = new Set(appState.tradeRecordsSelected);
+  ids.forEach((id) => checked ? selected.add(id) : selected.delete(id));
+  if (selected.size > 500) {
+    toast("单次最多选择 500 条记录", true);
+  } else {
+    appState.tradeRecordsSelected = selected;
+  }
+  renderTradeRecords();
+}
+
+async function loadTradeRecords(page = appState.tradeRecordsPage, pageSize = appState.tradeRecordsPageSize) {
+  if (appState.tradeRecordsLoading || appState.tradeRecordsDeleting || appState.maintenanceBusy) return;
+  const request = ++appState.tradeRecordsRequest;
+  const generation = appState.dataGeneration;
+  appState.tradeRecordsLoading = true;
+  updateTradeRecordControls();
   try {
-    await api(`/api/trade/records/${recordId}`, { method: "DELETE" });
-    appState.tradeRecords = (appState.tradeRecords || []).filter((record) => Number(record.id) !== recordId);
+    const result = await api(`/api/trade/records/page?page=${page}&page_size=${pageSize}`);
+    if (request !== appState.tradeRecordsRequest || generation !== appState.dataGeneration || appState.maintenanceBusy) return;
+    appState.tradeRecords = result.items;
+    appState.tradeRecordsTotal = result.total;
+    appState.tradeRecordsPage = result.page;
+    appState.tradeRecordsPageSize = result.page_size;
+    result.items.forEach((record) => {
+      if (!record.can_delete) appState.tradeRecordsSelected.delete(Number(record.id));
+    });
     renderTradeRecords();
-    toast("未提交记录已删除");
-    await loadTrade();
+  } catch (error) {
+    if (request !== appState.tradeRecordsRequest || generation !== appState.dataGeneration) return;
+    if (!appState.tradeRecords.length) $("#tradeRecordCount").textContent = "记录暂不可用";
+    if (page !== appState.tradeRecordsPage || pageSize !== appState.tradeRecordsPageSize) toast(error.message, true);
+    console.warn("频道消息记录加载失败", error);
+  } finally {
+    if (request === appState.tradeRecordsRequest) {
+      appState.tradeRecordsLoading = false;
+      updateTradeRecordControls();
+    }
+  }
+}
+
+function changeTradeRecordsPage(page) {
+  const pages = Math.max(1, Math.ceil(appState.tradeRecordsTotal / appState.tradeRecordsPageSize));
+  if (!Number.isInteger(page)) {
+    updateTradeRecordControls();
+    return;
+  }
+  return loadTradeRecords(Math.max(1, Math.min(page, pages)));
+}
+
+async function deleteTradeRecords(ids) {
+  if (!ids.length || appState.tradeRecordsDeleting || appState.maintenanceBusy) return;
+  if (!window.confirm(`确定删除选中的 ${ids.length} 条消息处理记录？Telegram 原始消息保留，已提交或有关联受管订单的记录将跳过。`)) return;
+  const generation = appState.dataGeneration;
+  appState.tradeRecordsRequest += 1;
+  appState.tradeRecordsLoading = false;
+  appState.tradeRecordsDeleting = true;
+  updateTradeRecordControls();
+  try {
+    const result = await api("/api/trade/records/batch-delete", {
+      method: "POST", body: JSON.stringify({ ids }),
+    });
+    if (generation !== appState.dataGeneration) return;
+    ids.forEach((id) => appState.tradeRecordsSelected.delete(id));
+    const deleted = new Set(result.deleted_ids);
+    appState.tradeRecords = appState.tradeRecords.filter((record) => !deleted.has(Number(record.id)));
+    appState.tradeRecordsTotal = Math.max(0, appState.tradeRecordsTotal - deleted.size);
+    appState.tradeRecordsPage = Math.min(appState.tradeRecordsPage,
+      Math.max(1, Math.ceil(appState.tradeRecordsTotal / appState.tradeRecordsPageSize)));
+    renderTradeRecords();
+    const skipped = result.skipped_ids.length;
+    toast(`已删除 ${deleted.size} 条记录${skipped ? `，${skipped} 条记录已变化或不可删除，已跳过` : ""}`, skipped > 0);
   } catch (error) {
     toast(error.message, true);
-    await loadTrade();
+  } finally {
+    appState.tradeRecordsDeleting = false;
+    await loadTradeRecords();
+    updateTradeRecordControls();
   }
+}
+
+function deleteTradeRecord(recordId) {
+  if (Number.isInteger(recordId) && recordId > 0) return deleteTradeRecords([recordId]);
 }
 
 function renderTradeRecords() {
   const body = $("#tradeRecordsBody");
   const empty = $("#tradeRecordsEmpty");
   const records = appState.tradeRecords || [];
-  $("#tradeRecordCount").textContent = `${records.length} 条`;
+  $("#tradeRecordCount").textContent = `${appState.tradeRecordsTotal} 条`;
   body.innerHTML = records.map((record) => {
     const direction = record.direction ? String(record.direction).toUpperCase() : "--";
     const takeProfits = tradeRecordTargets(record);
@@ -631,13 +767,16 @@ function renderTradeRecords() {
     const requested = record.requested_size == null ? "--" : escapeHTML(record.requested_size);
     const filled = record.filled_size == null ? "--" : escapeHTML(record.filled_size);
     const orderId = record.entry_order_id == null ? "--" : escapeHTML(record.entry_order_id);
-    const canDelete = record.execution_status === "not_submitted" || record.execution_status === "error";
+    const canDelete = record.can_delete === true;
     const deleteLabel = record.execution_status === "error" ? "删除执行失败记录" : "删除未提交记录";
-    const action = canDelete ? `<button class="icon-button trade-record-delete" data-record-id="${escapeHTML(record.id)}" type="button" title="${deleteLabel}" aria-label="${deleteLabel}"><i data-lucide="trash-2"></i></button>` : "--";
+    const action = canDelete ? `<button class="icon-button btn btn-icon btn-outline-danger trade-record-delete" data-record-id="${escapeHTML(record.id)}" data-deletable="true" type="button" title="${deleteLabel}" aria-label="${deleteLabel}"><i data-lucide="trash-2"></i></button>` : "--";
+    const checked = appState.tradeRecordsSelected.has(Number(record.id));
+    const selection = `<input class="trade-record-checkbox" type="checkbox" data-record-select="${escapeHTML(record.id)}" data-deletable="${canDelete}" aria-label="选择消息 ${escapeHTML(messageId)}" ${checked ? "checked" : ""} ${canDelete ? "" : 'disabled title="已提交或有关联受管订单，不能删除"'}>`;
     const reasonText = String(record.reason || "");
     const reason = reasonText ? `<span class="trade-record-reason" title="${escapeHTML(reasonText)}">${escapeHTML(reasonText)}</span>` : "";
     const raw = rawText ? `<details class="trade-record-raw"><summary>原始消息</summary><pre>${escapeHTML(rawText)}</pre></details>` : "";
-    return `<tr>
+    return `<tr${checked ? ' class="is-selected"' : ""}>
+      <td class="trade-record-select-cell">${selection}</td>
       <td><time>${escapeHTML(tradeRecordTime(record.sent_at))}</time><span class="trade-record-sub">${escapeHTML(messageId)} · ${escapeHTML(record.signal_code || "消息")}</span>${raw}</td>
       <td><strong>${escapeHTML(record.contract || "--")}</strong><span class="trade-record-sub">${escapeHTML(direction)} · ${escapeHTML(record.action || "--")}</span></td>
       <td>${escapeHTML(tradeRecordEntry(record))}<span class="trade-record-sub">${escapeHTML(record.order_type || "--")}</span></td>
@@ -652,6 +791,7 @@ function renderTradeRecords() {
   }).join("");
   body.closest("table").classList.toggle("is-hidden", records.length === 0);
   empty.classList.toggle("is-hidden", records.length !== 0);
+  updateTradeRecordControls();
   initIcons(body);
 }
 
@@ -760,6 +900,9 @@ async function executeMaintenance() {
     appState.tgMessages = [];
     appState.tgHasMore = false;
     appState.tradeRecords = [];
+    appState.tradeRecordsTotal = 0;
+    appState.tradeRecordsPage = 1;
+    appState.tradeRecordsSelected.clear();
     appState.tradeAuto = null;
     if (action === "reset") {
       appState.tradeLog = [];
@@ -834,9 +977,9 @@ function renderTradePositions() {
       <td>${fmtMoney(position.mark_price)}</td><td>${fmtMoney(position.liq_price)}</td>
       <td>${escapeHTML(position.leverage)}</td><td class="${pnlClass}">${fmtMoney(position.unrealised_pnl)}</td>
       <td class="trade-actions">
-        <button class="text-button" data-trade-add data-contract="${escapeHTML(position.contract)}" data-dir="${direction}">加仓</button>
-        <button class="text-button" data-trade-tp data-contract="${escapeHTML(position.contract)}" data-size="${escapeHTML(position.size)}">止盈止损</button>
-        <button class="text-button" data-trade-close data-contract="${escapeHTML(position.contract)}">平仓</button>
+        <button class="text-button btn btn-sm btn-outline-secondary" type="button" data-trade-add data-contract="${escapeHTML(position.contract)}" data-dir="${direction}">加仓</button>
+        <button class="text-button btn btn-sm btn-outline-secondary" type="button" data-trade-tp data-contract="${escapeHTML(position.contract)}" data-size="${escapeHTML(position.size)}">止盈止损</button>
+        <button class="text-button btn btn-sm btn-outline-danger" type="button" data-trade-close data-contract="${escapeHTML(position.contract)}">平仓</button>
       </td></tr>`;
   }).join("");
 }
@@ -849,7 +992,7 @@ function renderTradeOrders() {
       <td>${escapeHTML(order.contract)}</td>
       <td><span class="direction-badge direction-${direction}">${direction === "long" ? "LONG" : "SHORT"}</span></td>
       <td>${escapeHTML(order.size)}</td><td>${fmtMoney(order.price)}</td><td>${escapeHTML(order.left)}</td>
-      <td><button class="text-button" data-trade-cancel="${escapeHTML(order.id)}">撤单</button></td></tr>`;
+      <td><button class="text-button btn btn-sm btn-outline-danger" type="button" data-trade-cancel="${escapeHTML(order.id)}">撤单</button></td></tr>`;
   }).join("");
 }
 
@@ -861,7 +1004,7 @@ function renderTradePriceOrders() {
       <td>${escapeHTML(order.contract)}</td><td>${fmtMoney(trigger.price)}</td>
       <td>${escapeHTML(trigger.rule === 1 ? "≥" : trigger.rule === 2 ? "≤" : trigger.rule)}</td>
       <td>${escapeHTML(order.size ?? "")}</td>
-      <td><button class="text-button" data-trade-cancel-price="${escapeHTML(order.id)}">撤销</button></td></tr>`;
+      <td><button class="text-button btn btn-sm btn-outline-danger" type="button" data-trade-cancel-price="${escapeHTML(order.id)}">撤销</button></td></tr>`;
   }).join("");
 }
 
@@ -900,20 +1043,9 @@ async function loadTrade() {
   if (appState.tradeLoading || appState.maintenanceBusy) return;
   const generation = appState.dataGeneration;
   appState.tradeLoading = true;
-  let recordsLoaded = false;
   try {
-    try {
-      const records = await api("/api/trade/records?limit=100");
-      if (generation !== appState.dataGeneration || appState.maintenanceBusy) return;
-      appState.tradeRecords = Array.isArray(records) ? records : [];
-      recordsLoaded = true;
-      renderTradeRecords();
-    } catch (error) {
-      if (!appState.tradeRecords.length) {
-        $("#tradeRecordCount").textContent = "记录暂不可用";
-      }
-      console.warn("频道消息记录加载失败", error);
-    }
+    await loadTradeRecords();
+    if (generation !== appState.dataGeneration || appState.maintenanceBusy) return;
 
     let status;
     try {
@@ -968,7 +1100,6 @@ async function loadTrade() {
     }
   } finally {
     appState.tradeLoading = false;
-    if (recordsLoaded) renderTradeRecords();
   }
 }
 
@@ -1177,7 +1308,13 @@ function switchView(name, updateHash = true) {
   const view = $(`#view-${name}`);
   if (!view) return;
   $$(".view").forEach((item) => item.classList.toggle("is-active", item === view));
-  $$(".nav-item").forEach((item) => item.classList.toggle("is-active", item.dataset.view === name));
+  $$(".nav-item").forEach((item) => {
+    const active = item.dataset.view === name;
+    item.classList.toggle("is-active", active);
+    item.classList.toggle("active", active);
+    if (active) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  });
   $("#pageTitle").textContent = view.dataset.title;
   $("#breadcrumbLabel").textContent = view.dataset.label;
   if (updateHash) history.replaceState(null, "", `#${name}`);
@@ -1234,19 +1371,64 @@ async function testTelegram() {
 
 function bindSegmented(containerSelector, stateKey, render) {
   $$("button", $(containerSelector)).forEach((button) => button.addEventListener("click", () => {
-    $$("button", $(containerSelector)).forEach((item) => item.classList.remove("is-active"));
-    button.classList.add("is-active");
+    $$("button", $(containerSelector)).forEach((item) => item.classList.remove("is-active", "active"));
+    button.classList.add("is-active", "active");
     appState[stateKey] = button.dataset.filter;
     render();
   }));
 }
 
 function initEvents() {
-  $$('.nav-item').forEach((button) => button.addEventListener("click", () => switchView(button.dataset.view)));
+  const sidebar = $("#sidebarMenu");
+  const closeMobileNavigation = () => {
+    sidebar.classList.remove("is-open");
+    document.body.classList.remove("nav-open");
+    $("#sidebarBackdrop").hidden = true;
+    $("#sidebarToggle").setAttribute("aria-expanded", "false");
+  };
+  const toggleMobileNavigation = () => {
+    const open = !sidebar.classList.contains("is-open");
+    sidebar.classList.toggle("is-open", open);
+    document.body.classList.toggle("nav-open", open);
+    $("#sidebarBackdrop").hidden = !open;
+    $("#sidebarToggle").setAttribute("aria-expanded", String(open));
+  };
+  $$('.nav-item').forEach((button) => button.addEventListener("click", () => {
+    closeMobileNavigation();
+    switchView(button.dataset.view);
+  }));
+  $("#sidebarToggle").addEventListener("click", toggleMobileNavigation);
+  $("#sidebarClose").addEventListener("click", closeMobileNavigation);
+  $("#sidebarBackdrop").addEventListener("click", closeMobileNavigation);
+  window.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMobileNavigation(); });
   $$('[data-trade-tab]').forEach((button) => button.addEventListener("click", () => switchTradeTab(button.dataset.tradeTab)));
   $("#tradeRecordsBody").addEventListener("click", (event) => {
-    const button = event.target.closest("[data-record-id]");
+    const button = event.target.closest(".trade-record-delete");
     if (button) deleteTradeRecord(Number(button.dataset.recordId));
+  });
+  $("#tradeRecordsBody").addEventListener("change", (event) => {
+    const checkbox = event.target.closest("[data-record-select]");
+    if (checkbox && !checkbox.disabled) selectTradeRecords([Number(checkbox.dataset.recordSelect)], checkbox.checked);
+  });
+  $("#tradeRecordsSelectAll").addEventListener("change", (event) => {
+    selectTradeRecords(appState.tradeRecords.filter((record) => record.can_delete).map((record) => Number(record.id)), event.target.checked);
+  });
+  $("#tradeRecordsClearSelection").addEventListener("click", () => {
+    appState.tradeRecordsSelected.clear();
+    renderTradeRecords();
+  });
+  $("#tradeRecordsBatchDelete").addEventListener("click", () => deleteTradeRecords([...appState.tradeRecordsSelected]));
+  $("#tradeRecordsPageSize").addEventListener("change", (event) => loadTradeRecords(1, Number(event.target.value)));
+  $("#tradeRecordsPage").addEventListener("change", (event) => changeTradeRecordsPage(Number(event.target.value)));
+  $("#tradeRecordsPages").addEventListener("click", (event) => {
+    const button = event.target.closest("#tradeRecordsPrev, #tradeRecordsNext, [data-record-page]");
+    if (!button || button.disabled) return;
+    const page = button.id === "tradeRecordsPrev"
+      ? appState.tradeRecordsPage - 1
+      : button.id === "tradeRecordsNext"
+        ? appState.tradeRecordsPage + 1
+        : Number(button.dataset.recordPage);
+    changeTradeRecordsPage(page);
   });
   $$('[data-view-jump]').forEach((button) => button.addEventListener("click", () => switchView(button.dataset.viewJump)));
   $("#refreshButton").addEventListener("click", () => refreshAll(true));
@@ -1305,6 +1487,7 @@ function initEvents() {
     if (event.target === dialog) dialog.close();
   }));
   window.addEventListener("hashchange", () => switchView(location.hash.slice(1) || "overview", false));
+  window.addEventListener("resize", closeMobileNavigation);
 }
 
 document.addEventListener("DOMContentLoaded", async () => {

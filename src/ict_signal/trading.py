@@ -49,7 +49,7 @@ def symbol_name(contract: str) -> str:
 @dataclass(frozen=True, slots=True)
 class TradeIntent:
     is_trading: bool
-    action: str  # open | add | close | ignore
+    action: str  # open | add | reduce | close | cancel | move_stop | ignore | review
     contract: str
     direction: str = ""  # long | short
     size: float | None = None

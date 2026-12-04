@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,7 +69,6 @@ class Settings:
     tg_api_id: int = 0
     tg_api_hash: str = ""
     tg_listen_chat: str = ""
-    tg_backfill_limit: int = 200
     tg_session_path: Path = Path("data/tg_listener.session")
     tg_proxy: str = ""
     trading_enabled: bool = False
@@ -85,9 +85,9 @@ class Settings:
     auto_trade_enabled: bool = False
     auto_trade_real_enabled: bool = False
     auto_trade_size: float = 0.0
-    auto_trade_leverage: int = 3
+    auto_trade_leverage: int = 100
     auto_trade_default_major_leverage: int = 100
-    auto_trade_default_major_position_pct: float = 5.0
+    auto_trade_default_margin_usdt: float = 50.0
     auto_trade_tp_pct: float = 0.0
     auto_trade_sl_pct: float = 0.0
     auto_trade_sl_pct: float = 0.0
@@ -143,7 +143,6 @@ class Settings:
             tg_api_id=_optional_int("TG_API_ID", 0),
             tg_api_hash=os.getenv("TG_API_HASH", "").strip(),
             tg_listen_chat=os.getenv("TG_LISTEN_CHAT", "").strip(),
-            tg_backfill_limit=_optional_int("TG_BACKFILL_LIMIT", 200),
             tg_session_path=Path(
                 os.getenv("TG_SESSION_PATH", "data/tg_listener.session")
             ),
@@ -166,9 +165,9 @@ class Settings:
             auto_trade_enabled=_bool("AUTO_TRADE_ENABLED", False),
             auto_trade_real_enabled=_bool("AUTO_TRADE_REAL_ENABLED", False),
             auto_trade_size=_optional_float("AUTO_TRADE_SIZE", 0.0),
-            auto_trade_leverage=_optional_int("AUTO_TRADE_LEVERAGE", 3),
+            auto_trade_leverage=_optional_int("AUTO_TRADE_LEVERAGE", 100),
             auto_trade_default_major_leverage=_optional_int("AUTO_TRADE_DEFAULT_MAJOR_LEVERAGE", 100),
-            auto_trade_default_major_position_pct=_optional_float("AUTO_TRADE_DEFAULT_MAJOR_POSITION_PCT", 5.0),
+            auto_trade_default_margin_usdt=_optional_float("AUTO_TRADE_DEFAULT_MARGIN_USDT", 50.0),
             auto_trade_tp_pct=_optional_float("AUTO_TRADE_TP_PCT", 0.0),
             auto_trade_sl_pct=_optional_float("AUTO_TRADE_SL_PCT", 0.0),
             auto_trade_max_positions=_optional_int("AUTO_TRADE_MAX_POSITIONS", 1),
@@ -243,8 +242,6 @@ class Settings:
             )
         if self.tg_api_id < 0:
             raise ValueError("TG_API_ID must be a positive integer")
-        if not 0 <= self.tg_backfill_limit <= 500:
-            raise ValueError("TG_BACKFILL_LIMIT must be between 0 and 500")
         if self.tg_proxy:
             scheme = urlparse(self.tg_proxy).scheme.lower()
             if scheme not in {"http", "socks5", "socks4"}:
@@ -276,10 +273,12 @@ class Settings:
             raise ValueError("AUTO_TRADE_RANGE_MODE must be first, midpoint or split_ends")
         if not 1 <= self.auto_trade_default_major_leverage <= self.auto_trade_max_leverage:
             raise ValueError("AUTO_TRADE_DEFAULT_MAJOR_LEVERAGE exceeds local leverage cap")
-        if not 0 < self.auto_trade_default_major_position_pct <= self.auto_trade_max_position_pct:
-            raise ValueError("AUTO_TRADE_DEFAULT_MAJOR_POSITION_PCT exceeds local margin cap")
         if not 1 <= self.auto_trade_max_leverage <= 100:
             raise ValueError("AUTO_TRADE_MAX_LEVERAGE must be between 1 and 100")
+        if not 1 <= self.auto_trade_leverage <= self.auto_trade_max_leverage:
+            raise ValueError("AUTO_TRADE_LEVERAGE exceeds local leverage cap")
+        if not math.isfinite(self.auto_trade_default_margin_usdt) or self.auto_trade_default_margin_usdt <= 0:
+            raise ValueError("AUTO_TRADE_DEFAULT_MARGIN_USDT must be a finite positive amount")
         if not 0 < self.auto_trade_max_position_pct <= 100:
             raise ValueError("AUTO_TRADE_MAX_POSITION_PCT must be in (0,100]")
         if not 0 <= self.auto_trade_min_confidence <= 1:
@@ -299,8 +298,6 @@ class Settings:
                 )
             if self.auto_trade_size_mode == "fixed" and self.auto_trade_size <= 0:
                 raise ValueError("AUTO_TRADE_SIZE must be greater than 0 in fixed mode")
-            if self.auto_trade_leverage < 1:
-                raise ValueError("AUTO_TRADE_LEVERAGE must be >= 1")
             if self.auto_trade_tp_pct < 0 or self.auto_trade_sl_pct < 0:
                 raise ValueError("AUTO_TRADE_TP_PCT/SL_PCT must be >= 0")
             if self.auto_trade_max_positions < 1:

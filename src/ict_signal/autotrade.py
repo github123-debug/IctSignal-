@@ -28,12 +28,14 @@ class MessageTrader:
         self._baseline_ms = int(time.time() * 1000)
 
     def status(self) -> dict[str, Any]:
+        runtime_info = getattr(self.llm, "runtime_info", None)
         return {
             "enabled": self.enabled, "trading_env": self.settings.trading_env,
             "processed": self._processed, "traded": self._traded,
             "last_error": self._last_error,
             "last_intent": asdict(self._last_intent) if self._last_intent else None,
             "llm_usage": getattr(self.llm, "last_usage", {}),
+            "llm_runtime": runtime_info() if callable(runtime_info) else {},
         }
 
     async def start(self) -> None:
@@ -111,6 +113,8 @@ class MessageTrader:
                     result = await self.executor.execute(f"tg:{chat_id}:{message_id}", intent)
                 if result.get("status") == "success":
                     self._traded += 1
+                if result.get("status") == "cancelled":
+                    self._last_error = None
                 if result.get("status") in {"error", "unknown", "review"}:
                     self._last_error = str(result.get("error") or result.get("reason") or result["status"])
             except asyncio.CancelledError:

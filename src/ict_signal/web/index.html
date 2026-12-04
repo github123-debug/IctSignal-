@@ -6,42 +6,45 @@
     <meta name="color-scheme" content="light">
     <title>ICT Signal Monitor</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/static/vendor/tabler-1.8.1.min.css">
     <link rel="stylesheet" href="/static/styles.css">
     <script src="/static/vendor/lucide.min.js" defer></script>
     <script src="/static/app.js" defer></script>
   </head>
   <body>
     <div class="app-shell">
-      <aside class="sidebar" aria-label="主导航">
+      <aside class="sidebar offcanvas-lg offcanvas-start" id="sidebarMenu" tabindex="-1" aria-label="主导航">
         <div class="brand">
           <div class="brand-mark" aria-hidden="true"><i data-lucide="scan-line"></i></div>
           <div class="brand-copy">
             <strong>ICT SIGNAL</strong>
-            <span>Market monitor</span>
+            <span>交易监控工作台</span>
           </div>
         </div>
 
-        <nav class="nav-list">
-          <button class="nav-item is-active" data-view="overview" type="button">
-            <i data-lucide="layout-dashboard"></i><span>总览</span>
+        <button class="btn btn-icon btn-ghost-secondary sidebar-close" id="sidebarClose" type="button" title="关闭导航" aria-label="关闭导航"><i data-lucide="x"></i></button>
+        <div class="nav-caption">工作空间</div>
+        <nav class="nav-list nav nav-pills flex-column">
+          <button class="nav-item nav-link is-active active" data-view="overview" type="button" aria-current="page">
+            <i data-lucide="layout-dashboard"></i><span>市场总览</span>
           </button>
-          <button class="nav-item" data-view="contracts" type="button">
-            <i data-lucide="list-filter"></i><span>合约</span>
+          <button class="nav-item nav-link" data-view="contracts" type="button">
+            <i data-lucide="list-filter"></i><span>合约状态</span>
           </button>
-          <button class="nav-item" data-view="signals" type="button">
-            <i data-lucide="radio-tower"></i><span>信号</span>
+          <button class="nav-item nav-link" data-view="signals" type="button">
+            <i data-lucide="radio-tower"></i><span>信号历史</span>
           </button>
-          <button class="nav-item" data-view="tg" type="button">
-            <i data-lucide="messages-square"></i><span>群消息</span>
+          <button class="nav-item nav-link" data-view="tg" type="button">
+            <i data-lucide="messages-square"></i><span>频道消息</span>
           </button>
-          <button class="nav-item" data-view="trade" type="button">
-            <i data-lucide="wallet-cards"></i><span>交易</span>
+          <button class="nav-item nav-link" data-view="trade" type="button">
+            <i data-lucide="wallet-cards"></i><span>合约交易</span>
           </button>
-          <button class="nav-item" data-view="logs" type="button">
-            <i data-lucide="terminal-square"></i><span>日志</span>
+          <button class="nav-item nav-link" data-view="logs" type="button">
+            <i data-lucide="terminal-square"></i><span>运行日志</span>
           </button>
-          <button class="nav-item" data-view="config" type="button">
-            <i data-lucide="sliders-horizontal"></i><span>配置</span>
+          <button class="nav-item nav-link" data-view="config" type="button">
+            <i data-lucide="sliders-horizontal"></i><span>运行配置</span>
           </button>
         </nav>
 
@@ -50,19 +53,22 @@
           <div><span>行情源</span><strong id="sidebarSource">Gate</strong></div>
         </div>
       </aside>
+      <button class="sidebar-backdrop" id="sidebarBackdrop" type="button" aria-label="关闭导航" hidden></button>
 
       <div class="workspace">
         <header class="topbar">
-          <div>
-            <p class="breadcrumb">ICT SIGNAL / <span id="breadcrumbLabel">总览</span></p>
+          <div class="page-heading">
+            <button class="btn btn-icon btn-ghost-secondary sidebar-toggle" id="sidebarToggle" type="button" aria-controls="sidebarMenu" aria-expanded="false" title="打开导航" aria-label="打开导航"><i data-lucide="menu"></i></button>
+            <div><p class="breadcrumb">工作台 <i data-lucide="chevron-right"></i> <span id="breadcrumbLabel">总览</span></p>
             <h1 id="pageTitle">市场监控</h1>
+            </div>
           </div>
           <div class="topbar-actions">
             <div class="sync-copy"><span>最后同步</span><strong id="syncTime">--</strong></div>
             <span class="process-status is-loading" id="processBadge">
               <span class="status-dot"></span><span>连接中</span>
             </span>
-            <button class="icon-button" id="refreshButton" type="button" title="刷新数据" aria-label="刷新数据">
+            <button class="icon-button btn btn-icon btn-outline-secondary" id="refreshButton" type="button" title="刷新数据" aria-label="刷新数据">
               <i data-lucide="refresh-cw"></i>
             </button>
           </div>
@@ -71,22 +77,22 @@
         <main class="main-content">
           <section class="view is-active" id="view-overview" data-title="市场监控" data-label="总览">
             <div class="metric-band" aria-label="运行摘要">
-              <div class="metric-cell">
+              <div class="metric-cell card"><span class="metric-icon"><i data-lucide="scan-line"></i></span>
                 <span>扫描合约</span>
                 <strong id="metricContracts">--</strong>
                 <small id="metricUniverse">成交额筛选</small>
               </div>
-              <div class="metric-cell">
+              <div class="metric-cell card"><span class="metric-icon metric-icon-amber"><i data-lucide="workflow"></i></span>
                 <span>活跃序列</span>
                 <strong id="metricActive">--</strong>
                 <small>触及或 BOS 已确认</small>
               </div>
-              <div class="metric-cell">
+              <div class="metric-cell card"><span class="metric-icon metric-icon-blue"><i data-lucide="radio-tower"></i></span>
                 <span>今日信号</span>
                 <strong id="metricToday">--</strong>
                 <small id="metricTotal">累计 --</small>
               </div>
-              <div class="metric-cell">
+              <div class="metric-cell card"><span class="metric-icon metric-icon-violet"><i data-lucide="send"></i></span>
                 <span>Telegram</span>
                 <strong class="metric-word" id="metricTelegram">--</strong>
                 <small>信号推送通道</small>
@@ -102,23 +108,23 @@
                 </div>
               </div>
               <div class="command-group" aria-label="扫描器控制">
-                <button class="command-button is-primary" id="startScanner" type="button">
+                <button class="command-button btn btn-primary" id="startScanner" type="button">
                   <i data-lucide="play"></i><span>启动</span>
                 </button>
-                <button class="command-button" id="restartScanner" type="button">
+                <button class="command-button btn btn-outline-secondary" id="restartScanner" type="button">
                   <i data-lucide="rotate-cw"></i><span>重启</span>
                 </button>
-                <button class="command-button is-danger" id="stopScanner" type="button">
+                <button class="command-button btn btn-outline-danger" id="stopScanner" type="button">
                   <i data-lucide="square"></i><span>停止</span>
                 </button>
-                <button class="command-button" id="testTelegram" type="button" title="发送一条 Telegram 测试消息" aria-label="发送 Telegram 测试消息">
+                <button class="command-button btn btn-outline-secondary" id="testTelegram" type="button" title="发送一条 Telegram 测试消息" aria-label="发送 Telegram 测试消息">
                   <i data-lucide="send"></i><span>测试 TG</span>
                 </button>
               </div>
             </div>
 
             <div class="overview-grid">
-              <section class="panel pipeline-panel">
+              <section class="panel card pipeline-panel">
                 <div class="section-heading">
                   <div><span class="eyebrow">STATE MACHINE</span><h2>信号管线</h2></div>
                   <span class="quiet-value" id="pipelineTotal">0 个合约</span>
@@ -143,7 +149,7 @@
                 </div>
               </section>
 
-              <section class="panel activity-panel">
+              <section class="panel card activity-panel">
                 <div class="section-heading">
                   <div><span class="eyebrow">ACTIVITY</span><h2>信号活动</h2></div>
                   <span class="quiet-value">最近 14 天</span>
@@ -155,10 +161,10 @@
             <section class="table-section">
               <div class="section-heading">
                 <div><span class="eyebrow">LIVE SEQUENCES</span><h2>当前扫描状态</h2></div>
-                <button class="text-button" data-view-jump="contracts" type="button">查看全部 <i data-lucide="arrow-right"></i></button>
+                <button class="text-button btn btn-sm btn-outline-secondary" data-view-jump="contracts" type="button">查看全部 <i data-lucide="arrow-right"></i></button>
               </div>
               <div class="table-wrap">
-                <table>
+                <table class="table table-vcenter table-hover">
                   <thead><tr><th>合约</th><th>当前价格</th><th>24H</th><th>状态</th><th>关键流动性</th><th>FVG</th><th>最后更新</th></tr></thead>
                   <tbody id="overviewStatesBody"></tbody>
                 </table>
@@ -169,10 +175,10 @@
             <section class="table-section">
               <div class="section-heading">
                 <div><span class="eyebrow">RECENT SIGNALS</span><h2>最近信号</h2></div>
-                <button class="text-button" data-view-jump="signals" type="button">信号历史 <i data-lucide="arrow-right"></i></button>
+                <button class="text-button btn btn-sm btn-outline-secondary" data-view-jump="signals" type="button">信号历史 <i data-lucide="arrow-right"></i></button>
               </div>
               <div class="table-wrap">
-                <table>
+                <table class="table table-vcenter table-hover">
                   <thead><tr><th>时间</th><th>合约</th><th>方向</th><th>流动性</th><th>价格</th><th>推送</th></tr></thead>
                   <tbody id="overviewSignalsBody"></tbody>
                 </table>
@@ -185,18 +191,18 @@
             <div class="view-toolbar">
               <div class="search-field">
                 <i data-lucide="search"></i>
-                <input id="contractSearch" type="search" placeholder="搜索合约" autocomplete="off">
+                <input class="form-control form-control-sm" id="contractSearch" type="search" placeholder="搜索合约" autocomplete="off">
               </div>
-              <div class="segmented-control" id="stateFilters" aria-label="状态筛选">
-                <button class="is-active" data-filter="ALL" type="button">全部</button>
-                <button data-filter="ACTIVE" type="button">活跃</button>
-                <button data-filter="IDLE" type="button">等待</button>
-                <button data-filter="COOLDOWN" type="button">冷却</button>
+              <div class="segmented-control btn-group btn-group-sm" id="stateFilters" role="group" aria-label="状态筛选">
+                <button class="btn btn-outline-secondary is-active active" data-filter="ALL" type="button">全部</button>
+                <button class="btn btn-outline-secondary" data-filter="ACTIVE" type="button">活跃</button>
+                <button class="btn btn-outline-secondary" data-filter="IDLE" type="button">等待</button>
+                <button class="btn btn-outline-secondary" data-filter="COOLDOWN" type="button">冷却</button>
               </div>
               <span class="toolbar-count" id="contractCount">0 个合约</span>
             </div>
             <div class="table-wrap large-table">
-              <table>
+              <table class="table table-vcenter table-hover">
                 <thead><tr><th>合约</th><th>当前价格</th><th>24H</th><th>24H 成交额</th><th>状态</th><th>流动性</th><th>日内区间</th><th>更新</th></tr></thead>
                 <tbody id="contractsBody"></tbody>
               </table>
@@ -214,16 +220,16 @@
             <div class="view-toolbar">
               <div class="search-field">
                 <i data-lucide="search"></i>
-                <input id="signalSearch" type="search" placeholder="搜索合约或流动性" autocomplete="off">
+                <input class="form-control form-control-sm" id="signalSearch" type="search" placeholder="搜索合约或流动性" autocomplete="off">
               </div>
-              <div class="segmented-control" id="directionFilters" aria-label="方向筛选">
-                <button class="is-active" data-filter="ALL" type="button">全部</button>
-                <button data-filter="LONG" type="button">LONG</button>
-                <button data-filter="SHORT" type="button">SHORT</button>
+              <div class="segmented-control btn-group btn-group-sm" id="directionFilters" role="group" aria-label="方向筛选">
+                <button class="btn btn-outline-secondary is-active active" data-filter="ALL" type="button">全部</button>
+                <button class="btn btn-outline-secondary" data-filter="LONG" type="button">LONG</button>
+                <button class="btn btn-outline-secondary" data-filter="SHORT" type="button">SHORT</button>
               </div>
             </div>
             <div class="table-wrap large-table">
-              <table>
+              <table class="table table-vcenter table-hover">
                 <thead><tr><th>信号时间</th><th>合约</th><th>方向</th><th>流动性</th><th>FVG</th><th>价格</th><th>推送状态</th></tr></thead>
                 <tbody id="signalsBody"></tbody>
               </table>
@@ -242,10 +248,10 @@
               </div>
               <div class="tg-status-actions">
                 <span class="quiet-value" id="tgCounts">累计 0 · 今日 0</span>
-                <button class="command-button is-danger" id="clearTgHistory" type="button" disabled title="清空当前频道的 Telegram 原始消息记录">
+                <button class="command-button btn btn-outline-danger" id="clearTgHistory" type="button" disabled title="清空当前频道的 Telegram 原始消息记录">
                   <i data-lucide="trash-2"></i><span>清空本频道历史</span>
                 </button>
-                <button class="command-button" id="tgRestart" type="button">
+                <button class="command-button btn btn-outline-secondary" id="tgRestart" type="button">
                   <i data-lucide="rotate-cw"></i><span>重启监听</span>
                 </button>
               </div>
@@ -253,7 +259,7 @@
             <div class="view-toolbar">
               <div class="search-field">
                 <i data-lucide="search"></i>
-                <input id="tgSearch" type="search" placeholder="搜索发送者或消息内容" autocomplete="off">
+                <input class="form-control form-control-sm" id="tgSearch" type="search" placeholder="搜索发送者或消息内容" autocomplete="off">
               </div>
               <span class="toolbar-count" id="tgCount">0 条消息</span>
             </div>
@@ -262,53 +268,71 @@
               <i data-lucide="messages-square"></i><strong id="tgEmptyText">暂无群消息</strong>
             </div>
             <div class="tg-more is-hidden" id="tgMore">
-              <button class="command-button" id="tgLoadMore" type="button">
+              <button class="command-button btn btn-outline-secondary" id="tgLoadMore" type="button">
                 <i data-lucide="chevron-down"></i><span>加载更早</span>
               </button>
             </div>
           </section>
 
           <section class="view" id="view-trade" data-title="合约交易" data-label="交易">
-            <div class="trade-tabs" role="tablist" aria-label="合约交易内容">
-              <button class="trade-tab is-active" id="tradeTabRecords" role="tab" aria-selected="true" aria-controls="tradePanelRecords" data-trade-tab="records" type="button"><i data-lucide="messages-square"></i><span>频道消息处理记录</span></button>
-              <button class="trade-tab" id="tradeTabLog" role="tab" aria-selected="false" aria-controls="tradePanelLog" data-trade-tab="log" type="button"><i data-lucide="scroll-text"></i><span>交易日志</span></button>
-              <button class="trade-tab" id="tradeTabPositions" role="tab" aria-selected="false" aria-controls="tradePanelPositions" data-trade-tab="positions" type="button"><i data-lucide="briefcase-business"></i><span>交易持仓情况</span></button>
+            <div class="trade-tabs nav nav-tabs" role="tablist" aria-label="合约交易内容">
+              <button class="trade-tab nav-link is-active active" id="tradeTabRecords" role="tab" aria-selected="true" aria-controls="tradePanelRecords" data-trade-tab="records" type="button"><i data-lucide="messages-square"></i><span>频道消息处理记录</span></button>
+              <button class="trade-tab nav-link" id="tradeTabLog" role="tab" aria-selected="false" aria-controls="tradePanelLog" data-trade-tab="log" type="button"><i data-lucide="scroll-text"></i><span>交易日志</span></button>
+              <button class="trade-tab nav-link" id="tradeTabPositions" role="tab" aria-selected="false" aria-controls="tradePanelPositions" data-trade-tab="positions" type="button"><i data-lucide="briefcase-business"></i><span>交易持仓情况</span></button>
             </div>
             <section class="trade-tab-panel is-active" id="tradePanelRecords" role="tabpanel" aria-labelledby="tradeTabRecords" data-trade-panel="records">
               <div class="section-heading"><div><span class="eyebrow">CHANNEL SIGNALS</span><h2>频道消息处理记录</h2></div><span class="quiet-value" id="tradeRecordCount">0 条</span></div>
-              <div class="view-toolbar range-entry-toolbar"><label class="range-mode-label" for="rangeEntryMode">区间入场模式</label><select id="rangeEntryMode"><option value="first">只进首仓</option><option value="midpoint">进中间仓</option><option value="split_ends">首尾各一半</option></select><span class="toolbar-count" id="rangeModeStatus">交易关闭</span></div>
-              <p class="range-entry-note">区间消息按选定价位挂限价；明确市价消息立即执行。关联减仓/平仓消息会先撤销未成交入场单。</p>
-              <div class="table-wrap large-table trade-record-wrap"><table>
-                <thead><tr><th>时间 / 消息</th><th>合约 / 方向 / 动作</th><th>入场 / 类型</th><th>止损 / 止盈</th><th>杠杆 / 仓位</th><th>识别状态</th><th>执行 / 成交</th><th>请求 / 成交张数</th><th>订单 / 说明</th><th>操作</th></tr></thead>
+              <div class="trade-record-toolbar">
+                <div class="range-entry-toolbar"><label class="range-mode-label" for="rangeEntryMode">区间入场</label><select class="form-select form-select-sm" id="rangeEntryMode"><option value="first">只进首仓</option><option value="midpoint">进中间仓</option><option value="split_ends">首尾各一半</option></select><span class="toolbar-count" id="rangeModeStatus">交易关闭</span></div>
+                <div class="trade-record-actions">
+                <span class="toolbar-count" id="tradeRecordsSelectionCount" aria-live="polite">已选 0 条</span>
+                <button class="icon-button btn btn-icon btn-outline-secondary" id="tradeRecordsClearSelection" type="button" title="取消全部勾选" aria-label="取消全部勾选" disabled><i data-lucide="x"></i></button>
+                <button class="command-button btn btn-outline-danger" id="tradeRecordsBatchDelete" type="button" disabled><i data-lucide="trash-2"></i><span>批量删除</span></button>
+              </div>
+              <p class="range-entry-note">区间消息按选定价位挂限价；明确市价消息立即执行。关联减仓或平仓消息会先撤销未成交入场单。</p>
+              </div>
+              <div class="table-wrap large-table trade-record-wrap"><table class="table table-vcenter">
+                <thead><tr><th class="trade-record-select-cell"><input class="trade-record-checkbox" id="tradeRecordsSelectAll" type="checkbox" title="全选当前页可删除记录" aria-label="全选当前页可删除记录" disabled></th><th>时间 / 消息</th><th>合约 / 方向 / 动作</th><th>入场 / 类型</th><th>止损 / 止盈</th><th>杠杆 / 仓位</th><th>识别状态</th><th>执行 / 成交</th><th>请求 / 成交张数</th><th>订单 / 说明</th><th>操作</th></tr></thead>
                 <tbody id="tradeRecordsBody"></tbody>
               </table><div class="empty-state" id="tradeRecordsEmpty"><i data-lucide="messages-square"></i><strong>尚无频道消息处理记录</strong></div></div>
+              <div class="trade-record-pagination">
+                <span class="toolbar-count" id="tradeRecordsPageSummary" aria-live="polite">0–0 条，共 0 条</span>
+                <div class="trade-record-page-controls">
+                  <label for="tradeRecordsPageSize">每页</label>
+                  <select class="form-select form-select-sm" id="tradeRecordsPageSize"><option value="10">10 条</option><option value="20" selected>20 条</option><option value="50">50 条</option><option value="100">100 条</option></select>
+                  <nav class="trade-record-page-nav" aria-label="消息处理记录分页">
+                    <ul class="pagination pagination-sm" id="tradeRecordsPages" aria-label="选择记录页"></ul>
+                  </nav>
+                  <label class="trade-record-page-number" for="tradeRecordsPage">前往 <input class="form-control form-control-sm" id="tradeRecordsPage" type="number" min="1" max="1" value="1" aria-label="页码" disabled> / <span id="tradeRecordsPageCount">1</span> 页</label>
+                </div>
+              </div>
             </section>
             <section class="trade-tab-panel" id="tradePanelLog" role="tabpanel" aria-labelledby="tradeTabLog" data-trade-panel="log">
               <div class="section-heading"><div><span class="eyebrow">AUDIT</span><h2>交易日志</h2></div></div>
-              <div class="table-wrap"><table><thead><tr><th>时间</th><th>环境</th><th>动作</th><th>合约</th><th>订单号</th><th>结果</th></tr></thead><tbody id="tradeLogBody"></tbody></table></div>
+              <div class="table-wrap"><table class="table table-vcenter table-hover"><thead><tr><th>时间</th><th>环境</th><th>动作</th><th>合约</th><th>订单号</th><th>结果</th></tr></thead><tbody id="tradeLogBody"></tbody></table></div>
             </section>
             <section class="trade-tab-panel" id="tradePanelPositions" role="tabpanel" aria-labelledby="tradeTabPositions" data-trade-panel="positions">
               <div class="trade-env" id="tradeEnvBanner"></div><div id="tradeAccountError" class="negative" role="alert"></div><div class="trade-account" id="tradeAccountStrip"></div>
-              <div class="view-toolbar"><button class="command-button is-primary" id="tradeNewOrder" type="button"><i data-lucide="plus"></i><span>下单</span></button><button class="command-button" id="tradeRefreshBtn" type="button"><i data-lucide="refresh-cw"></i><span>刷新</span></button><span class="toolbar-count" id="tradePollTime">--</span></div>
+              <div class="view-toolbar"><button class="command-button btn btn-primary" id="tradeNewOrder" type="button"><i data-lucide="plus"></i><span>下单</span></button><button class="command-button btn btn-outline-secondary" id="tradeRefreshBtn" type="button"><i data-lucide="refresh-cw"></i><span>刷新</span></button><span class="toolbar-count" id="tradePollTime">--</span></div>
               <div class="trade-auto" id="tradeAutoCard"></div><div class="trade-grid">
-                <section class="panel"><div class="section-heading"><div><span class="eyebrow">POSITIONS</span><h2>持仓</h2></div></div><div class="table-wrap"><table><thead><tr><th>合约</th><th>方向</th><th>张数</th><th>开仓价</th><th>标记价</th><th>强平价</th><th>杠杆</th><th>未实现盈亏</th><th>操作</th></tr></thead><tbody id="tradePositionsBody"></tbody></table></div></section>
-                <section class="panel"><div class="section-heading"><div><span class="eyebrow">OPEN ORDERS</span><h2>挂单</h2></div></div><div class="table-wrap"><table><thead><tr><th>合约</th><th>方向</th><th>张数</th><th>委托价</th><th>剩余</th><th>操作</th></tr></thead><tbody id="tradeOrdersBody"></tbody></table></div></section>
-                <section class="panel"><div class="section-heading"><div><span class="eyebrow">PRICE ORDERS</span><h2>止盈 / 止损</h2></div></div><div class="table-wrap"><table><thead><tr><th>合约</th><th>触发价</th><th>规则</th><th>张数</th><th>操作</th></tr></thead><tbody id="tradePriceOrdersBody"></tbody></table></div></section>
+                <section class="panel card"><div class="section-heading"><div><span class="eyebrow">POSITIONS</span><h2>持仓</h2></div></div><div class="table-wrap"><table class="table table-vcenter table-hover"><thead><tr><th>合约</th><th>方向</th><th>张数</th><th>开仓价</th><th>标记价</th><th>强平价</th><th>杠杆</th><th>未实现盈亏</th><th>操作</th></tr></thead><tbody id="tradePositionsBody"></tbody></table></div></section>
+                <section class="panel card"><div class="section-heading"><div><span class="eyebrow">OPEN ORDERS</span><h2>挂单</h2></div></div><div class="table-wrap"><table class="table table-vcenter table-hover"><thead><tr><th>合约</th><th>方向</th><th>张数</th><th>委托价</th><th>剩余</th><th>操作</th></tr></thead><tbody id="tradeOrdersBody"></tbody></table></div></section>
+                <section class="panel card"><div class="section-heading"><div><span class="eyebrow">PRICE ORDERS</span><h2>止盈 / 止损</h2></div></div><div class="table-wrap"><table class="table table-vcenter table-hover"><thead><tr><th>合约</th><th>触发价</th><th>规则</th><th>张数</th><th>操作</th></tr></thead><tbody id="tradePriceOrdersBody"></tbody></table></div></section>
               </div>
             </section>
           </section>
 
           <section class="view" id="view-logs" data-title="运行日志" data-label="日志">
             <div class="view-toolbar">
-              <div class="segmented-control" id="logFilters" aria-label="日志筛选">
-                <button class="is-active" data-filter="ALL" type="button">全部</button>
-                <button data-filter="INFO" type="button">INFO</button>
-                <button data-filter="WARNING" type="button">WARNING</button>
-                <button data-filter="ERROR" type="button">ERROR</button>
+              <div class="segmented-control btn-group btn-group-sm" id="logFilters" role="group" aria-label="日志筛选">
+                <button class="btn btn-outline-secondary is-active active" data-filter="ALL" type="button">全部</button>
+                <button class="btn btn-outline-secondary" data-filter="INFO" type="button">INFO</button>
+                <button class="btn btn-outline-secondary" data-filter="WARNING" type="button">WARNING</button>
+                <button class="btn btn-outline-secondary" data-filter="ERROR" type="button">ERROR</button>
               </div>
               <div class="toolbar-actions">
                 <label class="toggle-control"><input id="logAutoScroll" type="checkbox" checked><span></span>自动滚动</label>
-                <button class="icon-button" id="refreshLogs" type="button" title="刷新日志" aria-label="刷新日志"><i data-lucide="refresh-cw"></i></button>
+                <button class="icon-button btn btn-icon btn-outline-secondary" id="refreshLogs" type="button" title="刷新日志" aria-label="刷新日志"><i data-lucide="refresh-cw"></i></button>
               </div>
             </div>
             <div class="log-console" id="logConsole" aria-live="polite"></div>
@@ -328,7 +352,7 @@
               <div class="maintenance-status" id="maintenanceStatus" aria-live="polite">正在读取安全状态…</div>
               <div class="maintenance-action">
                 <span>完整重置仅在交易、自动跟单和扫描器关闭，且没有未解决的托管委托时开放。</span>
-                <button class="command-button is-danger" id="resetDatabase" type="button" disabled>
+                  <button class="command-button btn btn-outline-danger" id="resetDatabase" type="button" disabled>
                   <i data-lucide="database"></i><span>重置数据库</span>
                 </button>
               </div>
@@ -341,7 +365,7 @@
     <dialog class="detail-dialog" id="contractDialog">
       <div class="dialog-header">
         <div><span class="eyebrow">CONTRACT DETAIL</span><h2 id="dialogSymbol">--</h2></div>
-        <button class="icon-button" data-dialog-close type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
+        <button class="icon-button btn btn-icon btn-ghost-secondary" data-dialog-close type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
       </div>
       <div class="dialog-body" id="contractDialogBody"></div>
     </dialog>
@@ -349,7 +373,7 @@
     <dialog class="detail-dialog signal-dialog" id="signalDialog">
       <div class="dialog-header">
         <div><span class="eyebrow">SIGNAL DETAIL</span><h2 id="signalDialogTitle">--</h2></div>
-        <button class="icon-button" data-dialog-close type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
+        <button class="icon-button btn btn-icon btn-ghost-secondary" data-dialog-close type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
       </div>
       <pre class="signal-message" id="signalMessage"></pre>
     </dialog>
@@ -357,7 +381,7 @@
     <dialog class="detail-dialog" id="tradeOrderDialog">
       <div class="dialog-header">
         <div><span class="eyebrow">PLACE ORDER</span><h2>下单</h2></div>
-        <button class="icon-button" data-dialog-close type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
+        <button class="icon-button btn btn-icon btn-ghost-secondary" data-dialog-close type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
       </div>
       <div class="dialog-body trade-form">
         <label class="trade-field"><span>合约</span><input id="tradeContract" placeholder="BTC_USDT" autocomplete="off"></label>
@@ -372,8 +396,8 @@
           <input id="tradeConfirmReal" type="checkbox"><span>我已确认这是真实资金环境</span>
         </label>
         <div class="trade-submit-row">
-          <button class="command-button" data-dialog-close type="button">取消</button>
-          <button class="command-button is-primary" id="tradeSubmit" type="button">提交订单</button>
+          <button class="command-button btn btn-outline-secondary" data-dialog-close type="button">取消</button>
+          <button class="command-button btn btn-primary" id="tradeSubmit" type="button">提交订单</button>
         </div>
       </div>
     </dialog>
@@ -381,15 +405,15 @@
     <dialog class="detail-dialog maintenance-dialog" id="maintenanceDialog" aria-labelledby="maintenanceDialogTitle">
       <div class="dialog-header">
         <div><span class="eyebrow">IRREVERSIBLE DATA ACTION</span><h2 id="maintenanceDialogTitle">--</h2></div>
-        <button class="icon-button" data-dialog-close type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
+        <button class="icon-button btn btn-icon btn-ghost-secondary" data-dialog-close type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
       </div>
       <div class="dialog-body maintenance-dialog-body">
         <p id="maintenanceDialogScope"></p>
         <p class="maintenance-backup">执行前服务器会创建数据库备份。此操作不触碰 Gate 上的委托和仓位。</p>
         <label class="trade-field"><span id="maintenancePhraseLabel">输入确认语</span><input id="maintenancePhrase" type="text" autocomplete="off" spellcheck="false"></label>
         <div class="trade-submit-row">
-          <button class="command-button" data-dialog-close type="button">取消</button>
-          <button class="command-button is-danger" id="maintenanceExecute" type="button" disabled><i data-lucide="trash-2"></i><span>确认执行</span></button>
+          <button class="command-button btn btn-outline-secondary" data-dialog-close type="button">取消</button>
+          <button class="command-button btn btn-outline-danger" id="maintenanceExecute" type="button" disabled><i data-lucide="trash-2"></i><span>确认执行</span></button>
         </div>
       </div>
     </dialog>

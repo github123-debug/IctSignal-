@@ -235,7 +235,6 @@ class TelegramGroupListener:
             "chat": self.settings.tg_listen_chat,
             "chat_id": chat_id,
             "chat_title": title,
-            "backfill_limit": self.settings.tg_backfill_limit,
             "proxy_configured": bool(self.settings.tg_proxy),
             "last_error": self._last_error,
             "last_message_at": _iso_utc(self.store.tg_last_message_at(chat_id)),
@@ -371,6 +370,8 @@ class TelegramGroupListener:
             parse_proxy(self.settings.tg_proxy)  # fail fast on a bad proxy URL
         client = self._make_client()
         self._client = client
+        # Telegram message timestamps have second precision.
+        self._started_at = datetime.now(timezone.utc).replace(microsecond=0)
         await client.connect()
         if not await client.is_user_authorized():
             raise SessionUnauthorized(
@@ -394,10 +395,8 @@ class TelegramGroupListener:
             self._on_edit_message, events.MessageEdited(chats=entity)
         )
 
-        await self._backfill(client, entity)
         self._state = STATE_CONNECTED
         self._last_error = None
-        self._started_at = datetime.now(timezone.utc)
         LOGGER.info(
             "Telegram group listener connected to %s (%s)",
             self._chat_title,
@@ -420,7 +419,7 @@ class TelegramGroupListener:
             self.settings.tg_api_id,
             self.settings.tg_api_hash,
             proxy=parse_proxy(self.settings.tg_proxy),
-            catch_up=True,
+            catch_up=False,
             connection_retries=3,
             retry_delay=2,
             auto_reconnect=True,
@@ -458,32 +457,14 @@ class TelegramGroupListener:
                 f"无法解析群 {raw}，请确认账号已加入该群，或用 tg-chats 复制群 id"
             ) from direct_error
 
-    async def _backfill(self, client: Any, entity: Any) -> None:
-        limit = self.settings.tg_backfill_limit
-        if limit <= 0:
-            return
-        chat_id = self._chat_id
-        if chat_id is None:
-            return
-        last_id = self.store.tg_max_message_id(chat_id)
-        kwargs: dict[str, Any] = {"limit": limit}
-        if last_id:
-            kwargs["min_id"] = last_id
-        try:
-            messages = await client.get_messages(entity, **kwargs)
-        except Exception as exc:  # noqa: BLE001 - backfill is best effort
-            LOGGER.warning("Telegram backfill failed: %s", exc)
-            return
-        inserted = 0
-        for message in reversed(list(messages or [])):
-            if self._store_message(message, chat_id, getattr(message, "sender", None)):
-                inserted += 1
-        LOGGER.info("Telegram backfill stored %d new message(s)", inserted)
-
     # -------------------------------------------------------------- handlers
     async def _on_new_message(self, event: Any) -> None:
         try:
             if self._chat_id is not None and event.chat_id != self._chat_id:
+                return
+            sent_ts = _to_ms(getattr(event.message, "date", None))
+            started_ts = _to_ms(self._started_at)
+            if sent_ts is not None and started_ts is not None and sent_ts < started_ts:
                 return
             sender = None
             try:
@@ -521,16 +502,6 @@ class TelegramGroupListener:
             data = normalize_message(event.message, event.chat_id, sender)
             if data is None:
                 return
-            if not self.store.update_tg_message(data):
-                self.store.insert_tg_message(data)
+            self.store.update_tg_message(data)
         except Exception:  # noqa: BLE001
             LOGGER.exception("Failed to update edited Telegram message")
-
-    def _store_message(self, message: Any, chat_id: int, sender: Any) -> bool:
-        data = normalize_message(message, chat_id, sender)
-        if data is None:
-            return False
-        stored = self.store.insert_tg_message(data)
-        from .trade_records import record_channel_signal
-        record_channel_signal(self.store, self.settings.trading_env, data)
-        return stored

@@ -315,7 +315,6 @@ class DashboardData:
             "tg_session_configured": session_file(
                 settings, self.workspace
             ).exists(),
-            "tg_backfill_limit": settings.tg_backfill_limit,
             "tg_proxy_configured": bool(settings.tg_proxy),
             "trading_enabled": settings.trading_enabled,
             "trading_env": settings.trading_env,
@@ -324,6 +323,8 @@ class DashboardData:
             "auto_trade_enabled": settings.auto_trade_enabled,
             "auto_trade_real_enabled": settings.auto_trade_real_enabled,
             "auto_trade_size_mode": settings.auto_trade_size_mode,
+            "auto_trade_leverage": settings.auto_trade_leverage,
+            "auto_trade_default_margin_usdt": settings.auto_trade_default_margin_usdt,
             "auto_trade_max_leverage": settings.auto_trade_max_leverage,
         }
 
@@ -343,6 +344,7 @@ class DashboardData:
             "auto_trade": {
                 "size": settings.auto_trade_size,
                 "leverage": settings.auto_trade_leverage,
+                "default_margin_usdt": settings.auto_trade_default_margin_usdt,
                 "tp_pct": settings.auto_trade_tp_pct,
                 "sl_pct": settings.auto_trade_sl_pct,
                 "max_positions": settings.auto_trade_max_positions,
@@ -381,7 +383,6 @@ class DashboardData:
                 "chat": self.settings.tg_listen_chat,
                 "chat_id": None,
                 "chat_title": "",
-                "backfill_limit": self.settings.tg_backfill_limit,
                 "proxy_configured": bool(self.settings.tg_proxy),
                 "last_error": None,
                 "last_message_at": None,
@@ -947,6 +948,32 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         if data.store is None:
             return []
         return data.store.channel_trade_records(settings.trading_env, limit)
+
+    @app.get("/api/trade/records/page")
+    async def trade_records_page(
+        page: int = Query(1, ge=1),
+        page_size: int = Query(20, ge=1, le=100),
+    ) -> dict[str, Any]:
+        total = data.store.channel_trade_record_count(settings.trading_env) if data.store else 0
+        page = min(page, max(1, (total + page_size - 1) // page_size))
+        items = data.store.channel_trade_records(
+            settings.trading_env, page_size, (page - 1) * page_size,
+        ) if data.store else []
+        return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+    @app.post("/api/trade/records/batch-delete")
+    async def delete_trade_records(payload: dict = Body(...)) -> dict[str, Any]:
+        ids = payload.get("ids")
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 500
+                or any(type(record_id) is not int or record_id <= 0 for record_id in ids)):
+            raise HTTPException(status_code=400, detail="请选择 1 至 500 条有效的消息处理记录")
+        if data.store is None:
+            raise HTTPException(status_code=503, detail="交易记录尚未初始化")
+        ids = list(dict.fromkeys(ids))
+        deleted = data.store.delete_unsubmitted_channel_trade_records(settings.trading_env, ids)
+        deleted_set = set(deleted)
+        return {"ok": True, "deleted_ids": deleted,
+                "skipped_ids": [record_id for record_id in ids if record_id not in deleted_set]}
 
     @app.delete("/api/trade/records/{record_id}")
     async def delete_trade_record(record_id: int) -> dict[str, Any]:

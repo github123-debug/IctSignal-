@@ -509,11 +509,21 @@ class SignalStore:
         )
         self.connection.commit()
 
-    def channel_trade_records(self, env: str, limit: int = 100) -> list[dict]:
+    def channel_trade_record_count(self, env: str) -> int:
+        return self.connection.execute(
+            'SELECT COUNT(*) FROM channel_trade_records WHERE env=?', (env,),
+        ).fetchone()[0]
+
+    def channel_trade_records(self, env: str, limit: int = 100, offset: int = 0) -> list[dict]:
         from .trade_records import trade_record_view
         rows = self.connection.execute(
-            'SELECT * FROM channel_trade_records WHERE env=? ORDER BY sent_ts DESC,id DESC LIMIT ?',
-            (env, limit),
+            '''SELECT r.*, EXISTS(
+                   SELECT 1 FROM managed_trades m
+                   WHERE m.env=r.env AND m.chat_id=r.chat_id AND m.message_id=r.message_id
+               ) AS has_managed_trade
+               FROM channel_trade_records r WHERE r.env=?
+               ORDER BY r.sent_ts DESC,r.id DESC LIMIT ? OFFSET ?''',
+            (env, limit, offset),
         ).fetchall()
         results = []
         for row in rows:
@@ -525,37 +535,45 @@ class SignalStore:
                 'SELECT state FROM managed_trades WHERE env=? AND fingerprint=?',
                 (env, f"tg:{row['chat_id']}:{row['message_id']}"),
             ).fetchone()
-            results.append(trade_record_view(dict(row), dict(decision) if decision else None,
-                                            json.loads(state['state']) if state else None))
+            view = trade_record_view(dict(row), dict(decision) if decision else None,
+                                     json.loads(state['state']) if state else None)
+            view['can_delete'] = (
+                row['execution_status'] in {'not_submitted', 'error'}
+                and not row['has_managed_trade']
+            )
+            results.append(view)
         return results
 
     def delete_unsubmitted_channel_trade_record(self, env: str, record_id: int) -> bool:
         """Delete local processing records only before submission or after a definite failure."""
+        return bool(self.delete_unsubmitted_channel_trade_records(env, [record_id]))
+
+    def delete_unsubmitted_channel_trade_records(self, env: str, record_ids: list[int]) -> list[int]:
+        record_ids = list(dict.fromkeys(record_ids))
+        if not record_ids:
+            return []
+        placeholders = ','.join('?' for _ in record_ids)
+        eligible = f'''env=? AND id IN ({placeholders})
+            AND execution_status IN ('not_submitted','error')
+            AND NOT EXISTS (SELECT 1 FROM managed_trades m
+                WHERE m.env=channel_trade_records.env
+                AND m.chat_id=channel_trade_records.chat_id
+                AND m.message_id=channel_trade_records.message_id)'''
+        params = (env, *record_ids)
         with self.connection:
-            row = self.connection.execute(
-                """SELECT chat_id, message_id FROM channel_trade_records
-                   WHERE env=? AND id=? AND execution_status IN ('not_submitted','error')""",
-                (env, record_id),
-            ).fetchone()
-            if row is None:
-                return False
-            managed = self.connection.execute(
-                """SELECT 1 FROM managed_trades
-                   WHERE env=? AND chat_id=? AND message_id=? LIMIT 1""",
-                (env, row["chat_id"], row["message_id"]),
-            ).fetchone()
-            if managed is not None:
-                return False
+            # Acquire the write lock before reading IDs; tombstones and deletion commit together.
             self.connection.execute(
-                """INSERT OR IGNORE INTO deleted_channel_trade_records(env,chat_id,message_id)
-                   VALUES (?,?,?)""",
-                (env, row["chat_id"], row["message_id"]),
+                f'''INSERT OR IGNORE INTO deleted_channel_trade_records(env,chat_id,message_id)
+                    SELECT env,chat_id,message_id FROM channel_trade_records WHERE {eligible}''',
+                params,
             )
+            deleted = {row['id'] for row in self.connection.execute(
+                f'SELECT id FROM channel_trade_records WHERE {eligible}', params,
+            )}
             self.connection.execute(
-                "DELETE FROM channel_trade_records WHERE env=? AND id=? AND execution_status IN ('not_submitted','error')",
-                (env, record_id),
+                f'DELETE FROM channel_trade_records WHERE {eligible}', params,
             )
-            return True
+        return [record_id for record_id in record_ids if record_id in deleted]
 
     def managed_trades(self, env: str, chat_id: int | None = None) -> list[dict]:
         query = "SELECT state FROM managed_trades WHERE env = ?"

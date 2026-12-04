@@ -12,7 +12,7 @@ from .agent_skill import MESSAGE_LIMIT, compact_context, load_channel_skill, ski
 
 SYSTEM_PROMPT = load_channel_skill()
 
-_ACTIONS = {"open", "add", "reduce", "close", "move_stop", "ignore", "review"}
+_ACTIONS = {"open", "add", "reduce", "close", "cancel", "move_stop", "ignore", "review"}
 _FIELDS = {
     "is_trading", "action", "contract", "direction", "size", "price", "tp", "sl",
     "confidence", "leverage", "position_pct", "position_pct_max", "order_type",
@@ -135,6 +135,9 @@ class LLMClient:
     async def close(self) -> None:
         await self.client.aclose()
 
+    def runtime_info(self) -> dict[str, Any]:
+        return {"skill_version": skill_version(), "supported_actions": sorted(_ACTIONS)}
+
     async def classify(self, text: str, context: dict[str, Any] | None = None) -> TradeIntent:
         self.last_usage = {"skill_version": skill_version(), "model": self.model}
         if not isinstance(text, str) or (context is not None and not isinstance(context, dict)):
@@ -242,7 +245,7 @@ class LLMClient:
                 issues.append("Contract is missing")
             if action == "open" and not direction:
                 issues.append("Opening direction is missing")
-            if action in {"add", "reduce", "close", "move_stop"} and fingerprint is None:
+            if action in {"add", "reduce", "close", "cancel", "move_stop"} and fingerprint is None:
                 issues.append("Follow-up target is unresolved")
             if action == "reduce" and numbers["size"] is None and percentages["reduce_pct"] is None:
                 issues.append("Reduction amount is missing")
