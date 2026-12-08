@@ -7,6 +7,7 @@ from typing import Any
 
 from .config import Settings
 from .llm import LLMError
+from .trading import explain_trading_error
 from .storage import SignalStore
 
 STALE_MESSAGE_WINDOW_MS = 300_000
@@ -31,6 +32,7 @@ class MessageTrader:
         runtime_info = getattr(self.llm, "runtime_info", None)
         return {
             "enabled": self.enabled, "trading_env": self.settings.trading_env,
+            "trading_exchange": getattr(self.settings, "trading_exchange", "gate"),
             "processed": self._processed, "traded": self._traded,
             "last_error": self._last_error,
             "last_intent": asdict(self._last_intent) if self._last_intent else None,
@@ -79,7 +81,7 @@ class MessageTrader:
             if chat_id != int(self.settings.tg_listen_chat):
                 return {"status": "skipped", "reason": "other_channel"}
         async with self._lock:
-            env = self.settings.trading_env
+            env = getattr(self.settings, "trading_scope", self.settings.trading_env)
             if not self.store.claim_agent_message(env, chat_id, message_id):
                 return {"status": "duplicate"}
             intent = None
@@ -116,12 +118,16 @@ class MessageTrader:
                 if result.get("status") == "cancelled":
                     self._last_error = None
                 if result.get("status") in {"error", "unknown", "review"}:
-                    self._last_error = str(result.get("error") or result.get("reason") or result["status"])
+                    self._last_error = explain_trading_error(
+                        result.get("error") or result.get("reason") or result["status"]
+                    )
             except asyncio.CancelledError:
                 # Persistent 'processing' is intentionally not replayed after a crash.
                 raise
             except Exception as exc:
-                self._last_error = str(exc) if isinstance(exc, LLMError) else type(exc).__name__
+                self._last_error = explain_trading_error(
+                    str(exc) if isinstance(exc, LLMError) else type(exc).__name__
+                )
                 result = {"status": "error", "error": self._last_error}
             if intent is not None and intent.is_trading:
                 self.store.save_channel_trade_record(env, message, asdict(intent),

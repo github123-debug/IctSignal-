@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import inspect
 import re
 import time
 from dataclasses import replace
@@ -8,7 +9,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_CEILING, InvalidOperation
 from typing import Any, Awaitable, Callable
 
 from .storage import SignalStore
-from .trading import TradeIntent, TradingError, contract_name
+from .trading import TradeIntent, TradingError, contract_name, explain_trading_error
 
 
 _FP = re.compile(r"^tg:(-?\d+):(\d+)$")
@@ -69,7 +70,7 @@ class ManagedTradeExecutor:
         self.settings = settings
         self.store = store
         self.client = client
-        self.env = str(getattr(settings, "trading_env", "demo"))
+        self.env = str(getattr(settings, "trading_scope", getattr(settings, "trading_env", "demo")))
 
     # -------------------------------------------------------------- utilities
     def _setting(self, name: str, default: Any) -> Any:
@@ -133,8 +134,15 @@ class ManagedTradeExecutor:
         self.store.finish_trade_operation(self.env, key, "success", result if isinstance(result, dict) else {"result": result})
         return "success", result
 
-    async def _client_call(self, method: str, *args: Any, **kwargs: Any) -> Any:
-        return await getattr(self.client, method)(*args, **kwargs)
+    async def _client_call(self, method: str, *args: Any, _contract: str | None = None, **kwargs: Any) -> Any:
+        target = getattr(self.client, method)
+        if _contract is not None:
+            try:
+                if "contract" in inspect.signature(target).parameters:
+                    kwargs["contract"] = _contract
+            except (TypeError, ValueError):
+                pass
+        return await target(*args, **kwargs)
 
     async def _price_order(
         self, contract: str, size: int, trigger: Decimal, rule: int, close: bool = False
@@ -159,6 +167,7 @@ class ManagedTradeExecutor:
             "chat_id": chat_id,
             "message_id": message_id,
             "env": self.env,
+            "exchange": str(getattr(self.settings, "trading_exchange", "gate")),
             "contract": contract_name(intent.contract),
             "direction": intent.direction,
             "status": "pending",
@@ -250,6 +259,11 @@ class ManagedTradeExecutor:
         maximum = int(max_raw.to_integral_value(rounding=ROUND_DOWN))
         if value < minimum or value > maximum:
             return None
+        min_quote = _num(_row_value(contract, "order_size_min_quote"))
+        price_value = _num(execution_price, _num(intent.price))
+        multiplier = _num(_row_value(contract, "quanto_multiplier", default=1), Decimal(1)) or Decimal(1)
+        if min_quote and price_value and Decimal(value) * multiplier * price_value < min_quote:
+            return None
         return value
 
     async def _mode_ok(self) -> bool:
@@ -303,8 +317,6 @@ class ManagedTradeExecutor:
             if current is None or reference is None or tolerance is None or abs(current - reference) > tolerance:
                 return self._review(state, '当前价格超出消息允许的价差范围，未追价')
             intent = replace(intent, price=float(current))
-        range_orders: list[tuple[Decimal, int]] = []
-        range_mode = None
         if intent.entry_min is not None and intent.entry_max != intent.entry_min:
             lower, upper = _num(intent.entry_min), _num(intent.entry_max)
             if lower is None or upper is None or lower >= upper:
@@ -316,7 +328,8 @@ class ManagedTradeExecutor:
                 return self._review(state, '止损价与区间入场方向不匹配')
             targets = tuple(getattr(intent, 'take_profits', ()) or ())
             first_target = _num(targets[0]) if targets else _num(intent.tp)
-            if first_target is not None and ((intent.direction == 'long' and first_target <= upper) or (intent.direction == 'short' and first_target >= lower)):
+            midpoint = (lower + upper) / Decimal(2)
+            if first_target is not None and ((intent.direction == 'long' and first_target <= midpoint) or (intent.direction == 'short' and first_target >= midpoint)):
                 return self._review(state, '首级止盈价与区间入场方向不匹配')
             if str(intent.order_type or '').lower() == 'market':
                 try:
@@ -334,22 +347,12 @@ class ManagedTradeExecutor:
                 intent = replace(intent, price=float(current), order_type='market')
                 state['execution_price'] = float(current)
             else:
-                mode = str(self.store.get_runtime_setting('auto_trade_range_mode') or self._setting('auto_trade_range_mode', 'first'))
-                range_mode = mode
-                if mode == 'first':
-                    entry_price = upper if intent.direction == 'long' else lower
-                    range_orders = [(entry_price, 1)]
-                elif mode == 'midpoint':
-                    range_orders = [((lower + upper) / Decimal(2), 1)]
-                elif mode == 'split_ends':
-                    range_orders = [(upper, 2), (lower, 2)] if intent.direction == 'long' else [(lower, 2), (upper, 2)]
-                else:
-                    return self._review(state, '未识别的区间入场模式')
-                intent = replace(intent, price=float(range_orders[0][0]), order_type='limit', requires_review=False)
+                entry_price = midpoint
+                intent = replace(intent, price=float(entry_price), order_type='limit')
                 state['entry_min'] = float(lower)
                 state['entry_max'] = float(upper)
-                state['entry_order_type'] = 'range_' + mode
-                state['execution_price'] = float(range_orders[0][0])
+                state['entry_order_type'] = 'limit_midpoint'
+                state['execution_price'] = float(entry_price)
         if intent.direction not in {"long", "short"}:
             return self._review(state, "缺少有效方向")
         requested_leverage = int(intent.leverage or self._setting("auto_trade_leverage", 100))
@@ -364,9 +367,7 @@ class ManagedTradeExecutor:
         if intent.requires_review or intent.confidence < float(self._setting("auto_trade_min_confidence", 0.9)):
             return self._review(state, intent.reason or "置信度不足或模型要求人工复核")
         stop = _num(intent.sl)
-        entry_level = _num(intent.entry_min if intent.direction == 'long' and intent.entry_min is not None
-                           else intent.entry_max if intent.direction == 'short' and intent.entry_max is not None
-                           else intent.price)
+        entry_level = _num(intent.price)
         if intent.direction == "long" and stop >= entry_level:
             return self._review(state, "多单止损价必须低于入场价")
         if intent.direction == "short" and stop <= entry_level:
@@ -381,6 +382,11 @@ class ManagedTradeExecutor:
         state["price_tolerance"] = float(intent.price_tolerance) if intent.price_tolerance is not None else None
         try:
             contract_info = await self._client_call("get_contract", state["contract"])
+            liquidation_reason = await self._liquidation_preflight(
+                state, intent, contract_info or {}, requested_leverage,
+            )
+            if liquidation_reason:
+                return self._review(state, liquidation_reason)
             # Existing exposure is not adopted implicitly. This prevents the
             # executor from managing manual positions or another channel's trade.
             existing_position = await self._live_position(state["contract"])
@@ -393,11 +399,12 @@ class ManagedTradeExecutor:
             ]
             if len(active) >= int(self._setting("auto_trade_max_positions", 1)):
                 return self._review(state, "托管持仓已达到最大同时持仓数")
-            sizing_intent = intent
-            if range_orders:
-                sizing_intent = replace(intent, position_pct_max=None)
-            size = await self._size(sizing_intent, contract_info or {}, state.get("execution_price"))
+            size = await self._size(intent, contract_info or {}, state.get("execution_price"))
         except Exception as exc:
+            if isinstance(exc, TradingError) and exc.label == "CONTRACT_NOT_FOUND":
+                environment = "模拟盘" if self.env == "demo" else "真实盘"
+                exchange = "Binance" if getattr(self.settings, "trading_exchange", "gate") == "binance" else "Gate"
+                return self._review(state, f"{exchange} {environment}不支持合约 {state['contract']}，未提交订单（CONTRACT_NOT_FOUND）")
             return self._review(state, f"无法计算合约数量: {exc}")
         if not size:
             return self._review(state, "无法得到合法的整数合约数量")
@@ -409,13 +416,12 @@ class ManagedTradeExecutor:
         if state.get('entry_order_type') is None:
             state['entry_order_type'] = str(intent.order_type or 'limit')
         state['requested_size'] = size
-        if range_orders:
-            state['entry_orders'] = [{'price': float(price), 'weight': weight,
-                                      'size': size if len(range_orders) == 1 else 0}
-                                     for price, weight in range_orders]
-            state['entry_order_type'] = 'range_' + str(range_mode or 'first')
-            state['entry_min'] = float(intent.entry_min)
-            state['entry_max'] = float(intent.entry_max)
+        state["source_size"] = intent.size
+        state["source_position_pct"] = intent.position_pct
+        state["source_position_pct_max"] = intent.position_pct_max
+        state["source_leverage"] = intent.leverage
+        state["leverage"] = requested_leverage
+        state["order_type"] = str(intent.order_type or "limit").lower()
         tps = tuple(getattr(intent, "take_profits", ()) or ())
         tp1 = _num(tps[0]) if tps else _num(intent.tp)
         state["tp1_price"] = float(tp1) if tp1 is not None else None
@@ -424,37 +430,6 @@ class ManagedTradeExecutor:
         self._save(state)  # durable pending before mutation
         leverage = requested_leverage
         key = f"{fingerprint}:open"
-        if range_orders:
-            submitted = []
-            for index, (price, weight) in enumerate(range_orders):
-                if len(range_orders) == 1:
-                    leg_size = size
-                elif index == 0:
-                    leg_size = (size + 1) // 2
-                else:
-                    leg_size = size // 2
-                if leg_size <= 0:
-                    return self._review(state, '区间分仓后张数不足，未提交挂单')
-                leg_key = f'{fingerprint}:open-leg:{index}'
-                state['entry_orders'][index]['size'] = leg_size
-                self._save(state)
-                result, order = await self._operation(
-                    leg_key, 'open', state['contract'], {'size': leg_size, 'price': float(price), 'direction': intent.direction},
-                    lambda p=price, n=leg_size: self._place_entry(state['contract'], _signed(intent.direction, n), replace(intent, price=float(p), order_type='limit'), leverage),
-                )
-                if result != 'success':
-                    state['status'] = 'unknown' if result == 'unknown' else 'review'
-                    state['state'] = result
-                    state['error'] = str(order)
-                    self._save(state)
-                    return {'status': state['status'], 'reason': state['error']}
-                order_id = str(_row_value(order, 'id', 'order_id', default=''))
-                state['entry_orders'][index]['order_id'] = order_id
-                submitted.append(order_id)
-                if index == 0:
-                    state['entry_order_id'] = order_id
-                self._save(state)
-            return {'status': 'pending', 'state': state}
         result, order = await self._operation(
             key, "open", state["contract"], {"size": size, "price": intent.price, "direction": intent.direction},
             lambda: self._place_entry(state["contract"], _signed(intent.direction, size), intent, leverage),
@@ -462,12 +437,51 @@ class ManagedTradeExecutor:
         if result != "success":
             state["status"] = "unknown" if result == "unknown" else "review"
             state["state"] = result
-            state["error"] = str(order)
+            state["error"] = explain_trading_error(order)
             self._save(state)
             return {"status": state["status"], "reason": state["error"]}
         state["entry_order_id"] = str(_row_value(order, "id", "order_id", default=""))
         self._save(state)
         return {"status": "pending", "state": state}
+
+    async def _liquidation_preflight(
+        self, state: dict, intent: TradeIntent, contract: dict,
+        leverage: int,
+    ) -> str | None:
+        """Reject entries that Gate can prove would liquidate immediately."""
+        maintenance = _num(_row_value(contract, "maintenance_rate"))
+        entry = _num(intent.price)
+        if maintenance is None or maintenance <= 0 or entry is None or entry <= 0:
+            return None
+        ticker_getter = getattr(self.client, "get_ticker", None)
+        if ticker_getter is None:
+            return None
+        try:
+            ticker = await ticker_getter(state["contract"])
+        except Exception as exc:
+            return f"无法读取 {state['contract']} 标记价，未提交订单: {type(exc).__name__}"
+        mark = _num(_row_value(ticker, "mark_price", "mark", "last"))
+        if mark is None or mark <= 0:
+            return f"无法读取 {state['contract']} 标记价，未提交订单"
+        leverage_value = Decimal(leverage)
+        # Gate's isolated liquidation boundary is approximated from entry,
+        # leverage, and maintenance rate. Rejecting at the boundary is safer
+        # than sending an order the exchange will reject after leverage setup.
+        if intent.direction == "long":
+            estimated_liq = entry * (Decimal(1) - Decimal(1) / leverage_value + maintenance)
+            immediate = mark <= estimated_liq
+        else:
+            estimated_liq = entry * (Decimal(1) + Decimal(1) / leverage_value - maintenance)
+            immediate = mark >= estimated_liq
+        if not immediate:
+            return None
+        state["mark_price"] = float(mark)
+        state["estimated_liquidation_price"] = float(estimated_liq)
+        return (
+            f"当前标记价 {mark:g} 已触及预估强平价 {estimated_liq:g}；"
+            f"{leverage}x {intent.direction} 入场会立即触发强平保护，未提交订单。"
+            "请降低杠杆或调整入场价"
+        )
 
 
     async def _place_entry(self, contract: str, size: int, intent: TradeIntent, leverage: int) -> Any:
@@ -535,7 +549,7 @@ class ManagedTradeExecutor:
         if state.get("status") == "unknown":
             return {"status": "review", "reason": "入场单状态未知，需先人工核对交易所委托"}
 
-        order = await self._client_call("get_order", str(order_id))
+        order = await self._client_call("get_order", str(order_id), _contract=state["contract"])
         order_size = abs(_integer(_num(
             _row_value(order, "size", default=state.get("requested_size", 0)), Decimal(0)
         ) or Decimal(0)))
@@ -563,7 +577,7 @@ class ManagedTradeExecutor:
             result, response = await self._operation(
                 f"{operation_fingerprint}:cancel-entry:{state['fingerprint']}:{order_id}",
                 "cancel_order", state["contract"], {"order_id": str(order_id)},
-                lambda: self._client_call("cancel_order", str(order_id)),
+                lambda: self._client_call("cancel_order", str(order_id), _contract=state["contract"]),
             )
             if result != "success":
                 state["status"] = "unknown" if result in {"unknown", "submitting"} else "review"
@@ -571,7 +585,7 @@ class ManagedTradeExecutor:
                 state["error"] = f"入场委托撤销结果未确认: {response}"
                 self._save(state)
                 return {"status": state["status"], "reason": state["error"]}
-            order = await self._client_call("get_order", str(order_id))
+            order = await self._client_call("get_order", str(order_id), _contract=state["contract"])
             order_size = abs(_integer(_num(
                 _row_value(order, "size", default=order_size), Decimal(order_size)
             ) or Decimal(order_size)))
@@ -638,6 +652,11 @@ class ManagedTradeExecutor:
                 return self._review(state, '区间剩余入场挂单撤销未确认，暂停减仓/平仓')
         if action == "move_stop":
             return await self._move_stop(state, intent, fingerprint)
+        if action == "add" and (
+            state.get("pending_order_id")
+            or state.get("state") in {"pending_entry", "pending_add", "pending_reduce", "range_partial_open"}
+        ):
+            return {"status": "review", "reason": "目标仓位仍有加仓或减仓委托处理中，确认完成后再加仓"}
         position = await self._live_position(state["contract"])
         if position is None:
             return self._review(state, "无法确认实时持仓")
@@ -686,14 +705,33 @@ class ManagedTradeExecutor:
             self._save(state)
             return {"status": "pending", "state": state}
         if action == "add":
-            return await self._add(state, intent, live_size, fingerprint)
+            if live_size <= 0:
+                return {"status": "review", "reason": "没有可确认的实时持仓，不能加仓"}
+            return await self._add(state, intent, live_size, fingerprint, position)
         return self._review(state, f"动作 {action} 尚未实现")
 
-    async def _add(self, state: dict, intent: TradeIntent, live_size: int, operation_fingerprint: str) -> dict:
+    async def _add(
+        self, state: dict, intent: TradeIntent, live_size: int,
+        operation_fingerprint: str, position: Any,
+    ) -> dict:
         size_value = _num(intent.size)
-        if size_value is None or size_value <= 0 or size_value != size_value.to_integral_value():
-            return self._review(state, "加仓必须明确正整数数量")
-        size = int(size_value)
+        if size_value is not None:
+            if size_value <= 0 or size_value != size_value.to_integral_value():
+                return {"status": "review", "reason": "加仓张数必须是正整数"}
+            size = int(size_value)
+        elif intent.position_pct is not None:
+            pct = _num(intent.position_pct)
+            pct_max = _num(intent.position_pct_max)
+            maximum_pct = Decimal(str(self._setting("auto_trade_max_position_pct", 10)))
+            if pct is None or pct <= 0 or pct > maximum_pct or (pct_max is not None and pct_max > maximum_pct):
+                return {"status": "review", "reason": f"加仓仓位比例必须在 0 至 {maximum_pct:g}% 本地上限内"}
+            # For a follow-up add, "加仓5%" means 5% of the currently
+            # confirmed position. Open-entry position_pct means margin allocation.
+            size = _integer(Decimal(live_size) * pct / Decimal(100))
+            if size <= 0:
+                size = 1
+        else:
+            return {"status": "review", "reason": "加仓需明确正整数张数或当前仓位比例"}
         key = f"{operation_fingerprint}:add:{state['fingerprint']}:{size}"
         order_result, order = await self._operation(
             key, "add", state["contract"], {"size": size, "target": state["fingerprint"]},
@@ -725,7 +763,7 @@ class ManagedTradeExecutor:
         method = "cancel_price_order"
         result, response = await self._operation(
             key, "cancel_price", state["contract"], {"order_id": order_id},
-            lambda: self._client_call(method, order_id),
+            lambda: self._client_call(method, order_id, _contract=state["contract"]),
         )
         if result == "success":
             state[f"{kind}_order_id"] = None
@@ -751,7 +789,7 @@ class ManagedTradeExecutor:
             key = f"{operation_fingerprint}:move_stop:{state['fingerprint']}:{target}"
             result, response = await self._operation(
                 key, "move_stop", state["contract"], {"trigger_price": float(target)},
-                lambda: self._client_call("amend_price_order", state["stop_order_id"], float(target)),
+                lambda: self._client_call("amend_price_order", state["stop_order_id"], float(target), _contract=state["contract"]),
             )
             if result != "success":
                 return self._review(state, f"移动止损失败: {response}")
@@ -871,12 +909,15 @@ class ManagedTradeExecutor:
             order_id = state.get("pending_order_id") or state.get("entry_order_id")
             if not order_id:
                 return
-            order = await self._client_call("get_order", str(order_id))
+            order = await self._client_call("get_order", str(order_id), _contract=state["contract"])
             requested = int(state.get("pending_reduce_size") or state.get("requested_size") or 0)
             order_size = abs(_integer(_num(_row_value(order, "size", default=requested), Decimal(requested)) or Decimal(requested)))
             left_value = _num(_row_value(order, "left", "remaining", default=order_size))
             left = abs(_integer(left_value if left_value is not None else Decimal(order_size)))
             order_status = str(_row_value(order, "status", default="")).lower()
+            if phase == "pending_entry":
+                state["entry_order_status"] = order_status
+                state["entry_finish_as"] = _row_value(order, "finish_as")
             filled = max(0, order_size - left)
             if filled <= 0 and phase == "pending_reduce" and state.get("pending_action") == "close" and order_status in {"finished", "closed"}:
                 close_position = await self._live_position(state["contract"])
@@ -884,24 +925,13 @@ class ManagedTradeExecutor:
                 if close_size == 0:
                     filled = int(state.get("filled_size") or state.get("pending_reduce_size") or 0)
             if filled <= 0:
-                if (phase == "pending_entry" and order_status == "open"
-                        and time.time() - state.get("submitted_at", time.time()) > 300):
-                    cancel_status, _ = await self._operation(
-                        f"{state['fingerprint']}:entry-timeout", "cancel_order", state["contract"],
-                        {"order_id": str(order_id)}, lambda: self._client_call("cancel_order", str(order_id)),
-                    )
-                    if cancel_status != "success":
-                        self._review(state, "限价单超时撤销结果未知，需人工核对")
-                    else:
-                        state["state"] = "pending_entry"
-                        state["cancel_requested"] = True
-                        self._save(state)
-                    return
                 terminal = order_status in {"finished", "cancelled", "canceled", "expired", "failed"}
                 if terminal and phase in {"pending_entry", "pending_add"}:
                     state["pending_order_id"] = None
                     state["status"] = "closed" if phase == "pending_entry" and not state.get("filled_size") else "open"
                     state["state"] = "entry_cancelled" if phase == "pending_entry" else "add_cancelled"
+                    if phase == "pending_entry":
+                        state["entry_filled_size"] = 0
                     state["error"] = "限价订单终止且未成交"
                     self._save(state)
                 elif terminal and phase == "pending_reduce":
@@ -925,7 +955,7 @@ class ManagedTradeExecutor:
                 if left > 0 and order_status in {"open", "new", "put", "pending"}:
                     cancel_status, _ = await self._operation(
                         f"{state['fingerprint']}:cancel-reduce-rest:{order_id}", "cancel_order", state["contract"], {"order_id": str(order_id)},
-                        lambda: self._client_call("cancel_order", str(order_id)),
+                        lambda: self._client_call("cancel_order", str(order_id), _contract=state["contract"]),
                     )
                     if cancel_status != "success":
                         state["status"] = "unknown"
@@ -983,7 +1013,7 @@ class ManagedTradeExecutor:
             if left > 0 and order_status in {"open", "new", "put", "pending"}:
                 cancel_status, cancel_result = await self._operation(
                     f"{state['fingerprint']}:cancel-remainder:{order_id}", "cancel_order", state["contract"], {"order_id": str(order_id)},
-                    lambda: self._client_call("cancel_order", str(order_id)),
+                    lambda: self._client_call("cancel_order", str(order_id), _contract=state["contract"]),
                 )
                 if cancel_status != "success":
                     state["status"] = "unknown" if cancel_status in {"unknown", "submitting"} else "review"
@@ -1036,7 +1066,7 @@ class ManagedTradeExecutor:
         live_size = abs(_integer(actual))
         stop_trigger_filled = False
         if state.get("stop_order_id"):
-            stop_order = await self._client_call("get_price_order", str(state["stop_order_id"]))
+            stop_order = await self._client_call("get_price_order", str(state["stop_order_id"]), _contract=state["contract"])
             finish = str(_row_value(stop_order, "finish_as", default="")).lower()
             stop_status = str(_row_value(stop_order, "status", default="")).lower()
             if finish in {"expired", "cancelled", "canceled", "failed"} or stop_status in {"cancelled", "canceled", "expired"}:
@@ -1045,7 +1075,7 @@ class ManagedTradeExecutor:
             if finish == "succeeded":
                 stop_trade_id = _row_value(stop_order, "trade_id")
                 if stop_trade_id:
-                    stop_trade = await self._client_call("get_order", str(stop_trade_id))
+                    stop_trade = await self._client_call("get_order", str(stop_trade_id), _contract=state["contract"])
                     stop_size = abs(_integer(_num(_row_value(stop_trade, "size", default=0), Decimal(0)) or Decimal(0)))
                     stop_left_value = _num(_row_value(stop_trade, "left", "remaining", default=stop_size))
                     stop_left = abs(_integer(stop_left_value if stop_left_value is not None else Decimal(stop_size)))
@@ -1072,7 +1102,7 @@ class ManagedTradeExecutor:
             if state.get("filled_size") and live_size != int(state["filled_size"]):
                 self._review(state, "实时持仓数量发生未经托管操作确认的变化")
             return
-        conditional = await self._client_call("get_price_order", str(price_order_id))
+        conditional = await self._client_call("get_price_order", str(price_order_id), _contract=state["contract"])
         if str(_row_value(conditional, "finish_as", default="")).lower() != "succeeded":
             if state.get("filled_size") and live_size != int(state["filled_size"]):
                 self._review(state, "实时持仓数量变化尚无已成功 TP1 触发记录")
@@ -1081,7 +1111,7 @@ class ManagedTradeExecutor:
         if not trade_id:
             return
         # A successful trigger only creates a normal order; it is not a fill.
-        tp_order = await self._client_call("get_order", str(trade_id))
+        tp_order = await self._client_call("get_order", str(trade_id), _contract=state["contract"])
         tp_size = abs(_integer(_num(_row_value(tp_order, "size", default=0), Decimal(0)) or Decimal(0)))
         tp_left_value = _num(_row_value(tp_order, "left", "remaining", default=tp_size))
         tp_left = abs(_integer(tp_left_value if tp_left_value is not None else Decimal(tp_size)))
@@ -1130,7 +1160,7 @@ class ManagedTradeExecutor:
         if old_id and str(old_id) != str(new_id):
             cancel_status, cancel_response = await self._operation(
                 f"{operation_key}:cancel-old:{old_id}", "cancel_price", state["contract"], {"order_id": str(old_id)},
-                lambda: self._client_call("cancel_price_order", str(old_id)),
+                lambda: self._client_call("cancel_price_order", str(old_id), _contract=state["contract"]),
             )
             if cancel_status != "success":
                 state["error"] = f"replacement stop active; old stop cancellation {cancel_status}: {cancel_response}"
@@ -1173,7 +1203,7 @@ class ManagedTradeExecutor:
         if old_id and str(old_id) != str(new_id):
             cancel_status, cancel_response = await self._operation(
                 f"{operation_key}:cancel-old:{old_id}", "cancel_price", state["contract"], {"order_id": str(old_id)},
-                lambda: self._client_call("cancel_price_order", str(old_id)),
+                lambda: self._client_call("cancel_price_order", str(old_id), _contract=state["contract"]),
             )
             if cancel_status != "success":
                 state["error"] = f"replacement TP1 active; old TP1 cancellation {cancel_status}: {cancel_response}"
@@ -1235,7 +1265,7 @@ class ManagedTradeExecutor:
         method = "cancel_price_order"
         result, _ = await self._operation(
             f"{state['fingerprint']}:cancel:{field}:{order_id}", "cancel_price", state["contract"], {"order_id": order_id},
-            lambda: self._client_call(method, order_id),
+            lambda: self._client_call(method, order_id, _contract=state["contract"]),
         )
         if result == "success":
             state[field] = None

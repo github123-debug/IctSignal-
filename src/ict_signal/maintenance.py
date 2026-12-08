@@ -8,8 +8,9 @@ from pathlib import Path
 from uuid import uuid4
 
 BUSINESS_TABLES = (
-    'runtime_state', 'signals', 'tg_messages', 'tg_state', 'trade_log',
+    'tg_messages', 'tg_state', 'trade_log',
     'auto_trades', 'managed_trades', 'agent_decisions', 'channel_trade_records', 'trade_operations',
+    'channel_inbox', 'automation_alerts',
 )
 
 

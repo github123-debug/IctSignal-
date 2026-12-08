@@ -256,10 +256,11 @@ class LLMClient:
         lower, upper = numbers['entry_min'], numbers['entry_max']
         if (lower is None) != (upper is None) or (lower is not None and lower > upper):
             raise LLMError('Entry range must have ordered lower and upper bounds')
-        if is_trading and lower is not None and upper != lower:
-            pass
-        if is_trading and lower is not None and upper != lower:
-            order_type = None
+        if is_trading and action == "open" and lower is not None:
+            # Use one limit at the stated price or the range midpoint.
+            numbers["price"] = (lower + upper) / 2
+            if order_type is None:
+                order_type = "limit"
         minimum, maximum = percentages["position_pct"], percentages["position_pct_max"]
         if minimum is not None and maximum is not None and minimum > maximum:
             raise LLMError("Position percentage range is inverted")

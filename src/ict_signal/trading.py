@@ -17,9 +17,31 @@ from .storage import SignalStore
 
 
 class TradingError(RuntimeError):
-    def __init__(self, message: str, *, unknown: bool = False) -> None:
+    def __init__(self, message: str, *, unknown: bool = False, label: str = "") -> None:
         super().__init__(message)
         self.unknown = unknown
+        self.label = label
+
+
+def explain_trading_error(value: Any) -> str:
+    """Turn exchange errors into stable, actionable operator-facing messages."""
+    label = ""
+    if isinstance(value, dict):
+        label = str(value.get("label") or "")
+        value = value.get("error") or value.get("message") or value
+    else:
+        label = str(getattr(value, "label", "") or "")
+    text = str(value)
+    if label == "LIQUIDATE_IMMEDIATELY" or "LIQUIDATE_IMMEDIATELY" in text:
+        return (
+            "Gate 拒绝开仓：按当前标记价和杠杆计算，订单成交后会立即接近或超过强平价 "
+            "（LIQUIDATE_IMMEDIATELY）；请降低杠杆或调整入场价后重新发送"
+        )
+    if label == "CONTRACT_NOT_FOUND" or "CONTRACT_NOT_FOUND" in text:
+        return "Gate 当前交易环境不支持该合约，未提交订单（CONTRACT_NOT_FOUND）"
+    if text == "加仓必须明确正整数数量":
+        return "加仓需明确正整数张数或当前仓位比例，例如：加仓5%"
+    return text
 
 
 def gate_sign(
@@ -157,6 +179,7 @@ class GateFuturesClient:
                     raise TradingError(
                         f"Gate rejected {method} {path} (HTTP {response.status_code}) {detail}".rstrip(),
                         unknown=method != "GET" and response.status_code >= 500,
+                        label=label,
                     )
                 return payload
             except TradingError:
@@ -317,7 +340,7 @@ class TradeExecutor:
         self.settings = settings
         self.store = store
         self.client = client
-        self.env = settings.trading_env
+        self.env = getattr(settings, "trading_scope", settings.trading_env)
 
     def _log(self, action: str, contract: str, payload: dict, order_id=None, status="success", message=None) -> None:
         try:

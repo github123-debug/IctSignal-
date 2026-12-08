@@ -271,7 +271,7 @@ class TelegramGroupListener:
             if not self.session_path().exists():
                 self._state = STATE_NO_SESSION
                 self._last_error = (
-                    "尚未登录 Telegram，请先在终端运行 ict-signal tg-login"
+                    "尚未登录 Telegram，请先在终端运行 python main.py tg-login"
                 )
                 return self.status()
             self._stop_event = asyncio.Event()
@@ -283,19 +283,27 @@ class TelegramGroupListener:
     async def stop(self) -> dict[str, Any]:
         async with self._lock:
             self._stop_event.set()
-            client = self._client
-            if client is not None:
+            task = self._task
+            if task is not None and not task.done():
+                task.cancel()
+                done, _ = await asyncio.wait({task}, timeout=5)
+                if not done:
+                    client = self._client
+                    if client is not None:
+                        try:
+                            await client.disconnect()
+                        except Exception:
+                            LOGGER.debug("Telegram disconnect failed", exc_info=True)
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                else:
+                    await asyncio.gather(task, return_exceptions=True)
+            elif self._client is not None:
                 try:
-                    await client.disconnect()
+                    await self._client.disconnect()
                 except Exception:
                     LOGGER.debug("Telegram disconnect failed", exc_info=True)
-            task = self._task
             self._task = None
-            if task is not None and not task.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(task), timeout=5)
-                except (asyncio.TimeoutError, asyncio.CancelledError):
-                    task.cancel()
             pending = list(self._handler_tasks)
             for handler_task in pending:
                 handler_task.cancel()
@@ -332,7 +340,7 @@ class TelegramGroupListener:
                     if "Unauthorized" in name or "AuthKey" in name:
                         self._authorized = False
                         self._last_error = (
-                            "Telegram 会话已失效，请重新运行 ict-signal tg-login"
+                            "Telegram 会话已失效，请重新运行 python main.py tg-login"
                         )
                         self._state = STATE_UNAUTHORIZED
                         LOGGER.warning("Telegram session rejected: %s", name)
@@ -375,7 +383,7 @@ class TelegramGroupListener:
         await client.connect()
         if not await client.is_user_authorized():
             raise SessionUnauthorized(
-                "Telegram 会话未授权或已失效，请重新运行 ict-signal tg-login"
+                "Telegram 会话未授权或已失效，请重新运行 python main.py tg-login"
             )
         self._authorized = True
         entity = await self._resolve_entity(client)
@@ -412,7 +420,7 @@ class TelegramGroupListener:
             from telethon.sessions import SQLiteSession
         except ImportError as exc:  # pragma: no cover - depends on environment
             raise RuntimeError(
-                "缺少 telethon 依赖，请执行 pip install telethon"
+                "缺少 telethon 依赖，请执行 python -m pip install -r requirements.txt"
             ) from exc
         return TelegramClient(
             SQLiteSession(str(self.session_path().with_suffix(""))),
@@ -422,7 +430,7 @@ class TelegramGroupListener:
             catch_up=False,
             connection_retries=3,
             retry_delay=2,
-            auto_reconnect=True,
+            auto_reconnect=False,
             request_retries=3,
         )
 
@@ -476,7 +484,9 @@ class TelegramGroupListener:
                 return
             stored = self.store.insert_tg_message(data)
             from .trade_records import record_channel_signal
-            record_channel_signal(self.store, self.settings.trading_env, data)
+            record_channel_signal(
+                self.store, getattr(self.settings, "trading_scope", self.settings.trading_env), data
+            )
             if stored and self._message_handler is not None and self._state == STATE_CONNECTED:
                 task = asyncio.create_task(self._run_handler(data), name="tg-message-agent")
                 self._handler_tasks.add(task)

@@ -1,22 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
-import os
 import sqlite3
-import subprocess
-import sys
-import threading
 import time
-from collections import Counter, deque
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import httpx
-import psutil
 import uvicorn
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
@@ -24,9 +18,9 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import Settings
 from .storage import SignalStore
-from .telegram import TelegramSender
 from .tg_listener import TelegramGroupListener, session_file
-from .trading import GateFuturesClient, TradingError, contract_name, symbol_name
+from .trading import GateFuturesClient, TradingError, contract_name, symbol_name, explain_trading_error
+from .binance_trading import BinanceUsdmFuturesClient
 from .managed_execution import ManagedTradeExecutor
 from .llm import LLMClient
 from .autotrade import MessageTrader
@@ -34,133 +28,14 @@ from .maintenance import MaintenanceError, clear_history, reset_database, reset_
 
 
 UTC = timezone.utc
-BEIJING = timezone(timedelta(hours=8), name="Asia/Shanghai")
 WEB_DIR = Path(__file__).with_name("web")
 LOGGER = logging.getLogger(__name__)
-
-
-def _utc_iso(value: str | None) -> str | None:
-    if not value:
-        return None
-    if value.endswith("Z"):
-        return value
-    return f"{value.replace(' ', 'T')}Z"
 
 
 def _ts_iso(value: int | None) -> str | None:
     if not value:
         return None
     return datetime.fromtimestamp(value / 1000, UTC).isoformat().replace("+00:00", "Z")
-
-
-class ProcessController:
-    def __init__(self, workspace: Path) -> None:
-        self.workspace = workspace
-        self.data_dir = workspace / "data"
-        self.pid_path = self.data_dir / "scanner.pid"
-        self.stdout_path = self.data_dir / "scanner.stdout.log"
-        self.stderr_path = self.data_dir / "scanner.stderr.log"
-        self._lock = threading.Lock()
-
-    def _pid(self) -> int | None:
-        try:
-            return int(self.pid_path.read_text(encoding="ascii").strip())
-        except (OSError, ValueError):
-            return None
-
-    def _process(self) -> psutil.Process | None:
-        pid = self._pid()
-        if not pid:
-            return None
-        try:
-            process = psutil.Process(pid)
-            if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
-                return None
-            command = " ".join(process.cmdline()).lower()
-            if "ict-signal" not in command and "ict_signal" not in command:
-                return None
-            return process
-        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-            return None
-
-    def status(self) -> dict[str, Any]:
-        process = self._process()
-        if process is None:
-            return {"running": False, "pid": None, "started_at": None, "uptime_seconds": 0}
-        try:
-            created = process.create_time()
-            return {
-                "running": True,
-                "pid": process.pid,
-                "started_at": datetime.fromtimestamp(created, UTC).isoformat().replace(
-                    "+00:00", "Z"
-                ),
-                "uptime_seconds": max(0, int(time.time() - created)),
-            }
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            return {"running": False, "pid": None, "started_at": None, "uptime_seconds": 0}
-
-    def assert_stopped(self) -> None:
-        """Maintenance must not interpret an access error as a stopped writer."""
-        pid = self._pid()
-        if pid is None:
-            if self.pid_path.exists():
-                raise MaintenanceError('扫描器 PID 文件无效或无法读取，无法确认后台已停止')
-            return
-        try:
-            process = psutil.Process(pid)
-            if process.is_running():
-                raise MaintenanceError('请先停止扫描器；无法在活动进程存在时重置数据库')
-        except psutil.NoSuchProcess:
-            return
-        except (psutil.AccessDenied, OSError) as exc:
-            raise MaintenanceError('无法确认扫描器已停止，拒绝重置') from exc
-
-    def start(self) -> dict[str, Any]:
-        with self._lock:
-            current = self._process()
-            if current is not None:
-                return self.status()
-            self.data_dir.mkdir(parents=True, exist_ok=True)
-            stdout = self.stdout_path.open("a", encoding="utf-8")
-            stderr = self.stderr_path.open("a", encoding="utf-8")
-            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            environment = os.environ.copy()
-            environment["PYTHONIOENCODING"] = "utf-8"
-            process = subprocess.Popen(
-                [sys.executable, "-m", "ict_signal", "live"],
-                cwd=self.workspace,
-                stdin=subprocess.DEVNULL,
-                stdout=stdout,
-                stderr=stderr,
-                env=environment,
-                creationflags=flags,
-                close_fds=True,
-            )
-            stdout.close()
-            stderr.close()
-            self.pid_path.write_text(str(process.pid), encoding="ascii")
-            time.sleep(0.25)
-            if process.poll() is not None:
-                raise RuntimeError("扫描进程启动后立即退出，请查看运行日志")
-            return self.status()
-
-    def stop(self) -> dict[str, Any]:
-        with self._lock:
-            process = self._process()
-            if process is None:
-                return self.status()
-            process.terminate()
-            try:
-                process.wait(timeout=8)
-            except psutil.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=3)
-            return self.status()
-
-    def restart(self) -> dict[str, Any]:
-        self.stop()
-        return self.start()
 
 
 class DashboardData:
@@ -172,13 +47,10 @@ class DashboardData:
             if settings.database_path.is_absolute()
             else workspace / settings.database_path
         )
-        self.process = ProcessController(workspace)
         self.listener: TelegramGroupListener | None = None
         self.store: SignalStore | None = None
         self.trade_client: GateFuturesClient | None = None
         self.trader: MessageTrader | None = None
-        self._market_cache: tuple[float, dict[str, dict[str, Any]]] = (0, {})
-        self._market_lock = asyncio.Lock()
         self._maintenance_lock = asyncio.Lock()
 
     def _connect(self) -> sqlite3.Connection:
@@ -186,129 +58,9 @@ class DashboardData:
         connection.row_factory = sqlite3.Row
         return connection
 
-    def states(self) -> list[dict[str, Any]]:
-        if not self.database.exists():
-            return []
-        with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT symbol, payload, updated_at FROM runtime_state ORDER BY symbol"
-            ).fetchall()
-        result: list[dict[str, Any]] = []
-        for row in rows:
-            payload = json.loads(row["payload"])
-            fvg = payload.get("trigger_fvg") or {}
-            result.append(
-                {
-                    "symbol": row["symbol"],
-                    "state": payload.get("state", "IDLE"),
-                    "initialized": bool(payload.get("initialized")),
-                    "liquidity_level": payload.get("trigger_liquidity_level"),
-                    "touch_ts": _ts_iso(payload.get("touch_ts")),
-                    "bos_ts": _ts_iso(payload.get("bos_ts")),
-                    "liquidity_wait_bars": payload.get("liquidity_wait_bars", 0),
-                    "entry_wait_bars": payload.get("entry_wait_bars", 0),
-                    "cooldown_bars": payload.get("cooldown_bars_remaining", 0),
-                    "day_high": payload.get("day_high"),
-                    "day_low": payload.get("day_low"),
-                    "last_bar_ts": _ts_iso(payload.get("last_1m_ts")),
-                    "updated_at": _utc_iso(row["updated_at"]),
-                    "touched_levels": payload.get("touched_levels", []),
-                    "invalidated_levels": payload.get("invalidated_levels", []),
-                    "fvg": (
-                        {
-                            "id": fvg.get("fvg_id"),
-                            "direction": fvg.get("direction"),
-                            "lower": fvg.get("lower"),
-                            "upper": fvg.get("upper"),
-                            "formed_at": _ts_iso(fvg.get("formed_at")),
-                        }
-                        if fvg
-                        else None
-                    ),
-                }
-            )
-        return result
-
-    def signals(self, limit: int) -> list[dict[str, Any]]:
-        if not self.database.exists():
-            return []
-        with self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT fingerprint, symbol, direction, fvg_id, liquidity_level,
-                       signal_ts, signal_price, message, delivery_status,
-                       delivery_error, created_at
-                FROM signals ORDER BY signal_ts DESC LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
-        return [
-            {
-                **dict(row),
-                "signal_at": _ts_iso(row["signal_ts"]),
-                "created_at": _utc_iso(row["created_at"]),
-            }
-            for row in rows
-        ]
-
-    def overview(self) -> dict[str, Any]:
-        states = self.states()
-        state_counts = Counter(item["state"] for item in states)
-        cooldown = sum(1 for item in states if item["cooldown_bars"] > 0)
-        signals = self.signals(500)
-        today = datetime.now(UTC).date()
-        signals_today = sum(
-            1
-            for item in signals
-            if item["signal_at"]
-            and datetime.fromisoformat(item["signal_at"].replace("Z", "+00:00")).date()
-            == today
-        )
-        updated = max((item["updated_at"] or "" for item in states), default="") or None
-        return {
-            "scanner": self.process.status(),
-            "source": self.settings.market_data_source,
-            "telegram_configured": bool(
-                self.settings.telegram_enabled
-                and self.settings.tg_bot_token
-                and self.settings.tg_chat_id
-            ),
-            "contract_count": len(states),
-            "signal_count": len(signals),
-            "signals_today": signals_today,
-            "last_update": updated,
-            "state_counts": {
-                "IDLE": state_counts.get("IDLE", 0),
-                "LIQUIDITY_TOUCHED": state_counts.get("LIQUIDITY_TOUCHED", 0),
-                "BOS_CONFIRMED": state_counts.get("BOS_CONFIRMED", 0),
-                "SIGNAL_FIRED": state_counts.get("SIGNAL_FIRED", 0),
-                "COOLDOWN": cooldown,
-            },
-        }
-
     def config(self) -> dict[str, Any]:
         settings = self.settings
         return {
-            "market_data_source": settings.market_data_source,
-            "universe": list(settings.symbols) if settings.symbols else "AUTO",
-            "top_n": settings.top_n,
-            "min_quote_volume_usdt": settings.min_quote_volume_usdt,
-            "poll_seconds": settings.poll_seconds,
-            "max_concurrency": settings.max_concurrency,
-            "fvg_definition": settings.fvg_definition,
-            "fvg_max_age_hours": settings.fvg_max_age_hours,
-            "mitigation_use_close": settings.mitigation_use_close,
-            "liquidity_tolerance_pct": settings.liquidity_tolerance_pct,
-            "bos_swing_window": settings.bos_swing_window,
-            "bos_atr_period": settings.bos_atr_period,
-            "bos_min_atr_mult": settings.bos_min_atr_mult,
-            "bos_timeout_bars_15m": settings.bos_timeout_bars_15m,
-            "entry_timeout_bars_15m": settings.entry_timeout_bars_15m,
-            "cooldown_bars_15m": settings.cooldown_bars_15m,
-            "stale_signal_minutes": settings.stale_signal_minutes,
-            "telegram_enabled": settings.telegram_enabled,
-            "telegram_token_configured": bool(settings.tg_bot_token),
-            "telegram_chat_configured": bool(settings.tg_chat_id),
             "tg_listen_enabled": settings.tg_listen_enabled,
             "tg_chat": settings.tg_listen_chat or "未指定",
             "tg_api_configured": bool(settings.tg_api_id and settings.tg_api_hash),
@@ -317,6 +69,7 @@ class DashboardData:
             ).exists(),
             "tg_proxy_configured": bool(settings.tg_proxy),
             "trading_enabled": settings.trading_enabled,
+            "trading_exchange": settings.trading_exchange,
             "trading_env": settings.trading_env,
             "trading_api_configured": bool(settings.trading_api_key and settings.trading_api_secret),
             "llm_configured": settings.llm_configured,
@@ -332,6 +85,7 @@ class DashboardData:
         settings = self.settings
         return {
             "enabled": settings.trading_enabled,
+            "exchange": settings.trading_exchange,
             "env": settings.trading_env,
             "base_url": settings.trading_base_url,
             "key_configured": bool(settings.trading_api_key and settings.trading_api_secret),
@@ -353,14 +107,44 @@ class DashboardData:
 
     def trade_auto(self) -> dict[str, Any]:
         settings = self.settings
-        rows = self.store.managed_trades(settings.trading_env) if self.store else []
+        scope = settings.trading_scope
+        rows = self.store.managed_trades(scope) if self.store else []
+        for row in rows:
+            if row.get("error"):
+                row["error"] = explain_trading_error(row["error"])
+        decisions = self.store.recent_agent_decisions(scope) if self.store else []
+        trader_status = self.trader.status() if self.trader else None
+        if trader_status and trader_status.get("last_error"):
+            trader_status["last_error"] = explain_trading_error(trader_status["last_error"])
+        for decision in decisions:
+            try:
+                result = json.loads(decision.get("result") or "{}")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(result, dict) and (result.get("error") or result.get("reason")):
+                key = "error" if result.get("error") else "reason"
+                result[key] = explain_trading_error(result[key])
+                decision["result"] = json.dumps(result, ensure_ascii=False)
+        if trader_status is not None and not trader_status.get("last_error"):
+            for decision in decisions:
+                if decision.get("status") not in {"error", "review", "unknown"}:
+                    continue
+                try:
+                    result = json.loads(decision.get("result") or "{}")
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(result, dict) and (result.get("error") or result.get("reason")):
+                    trader_status["last_error"] = explain_trading_error(
+                        result.get("error") or result.get("reason")
+                    )
+                    break
         return {
             "enabled": settings.auto_trade_enabled,
             "trading_env": settings.trading_env,
             "llm_configured": settings.llm_configured,
-            "trader": self.trader.status() if self.trader else None,
+            "trader": trader_status,
             "open_trades": [row for row in rows if row["status"] != "closed"],
-            "decisions": self.store.recent_agent_decisions(settings.trading_env) if self.store else [],
+            "decisions": decisions,
         }
 
     def trade_log(self, limit: int = 100) -> list[dict[str, Any]]:
@@ -436,81 +220,6 @@ class DashboardData:
             for row in rows
         ]
 
-    async def send_telegram_test(self) -> dict[str, Any]:
-        settings = self.settings
-        if not settings.telegram_enabled:
-            raise ValueError("Telegram 未启用，请检查 TELEGRAM_ENABLED 配置")
-        if not settings.tg_bot_token or not settings.tg_chat_id:
-            raise ValueError("Telegram 配置不完整，请检查 Bot Token 和 Chat ID")
-
-        overview = await asyncio.to_thread(self.overview)
-        sent_at = datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M:%S")
-        message = "\n".join(
-            [
-                "🧪 ICT SIGNAL | Telegram 测试",
-                "",
-                "✅ 消息通道连接正常",
-                f"📡 行情源：{str(settings.market_data_source).upper()}",
-                f"📊 扫描合约：{overview['contract_count']}",
-                f"🕒 时间（北京时间）：{sent_at}",
-                "",
-                "此消息仅用于连接测试，不是交易信号。",
-            ]
-        )
-        await TelegramSender(settings.tg_bot_token, settings.tg_chat_id).send(message)
-        return {"ok": True, "sent_at": sent_at, "message": "Telegram 测试消息已发送"}
-
-    def logs(self, lines: int) -> list[str]:
-        path = self.process.stderr_path
-        if not path.exists():
-            return []
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            return list(deque(handle, maxlen=lines))
-
-    async def market(self) -> dict[str, dict[str, Any]]:
-        expires, cached = self._market_cache
-        if time.monotonic() < expires:
-            return cached
-        async with self._market_lock:
-            expires, cached = self._market_cache
-            if time.monotonic() < expires:
-                return cached
-            if self.settings.market_data_source != "gate":
-                return {}
-            try:
-                async with httpx.AsyncClient(
-                    base_url=self.settings.gate_base_url, timeout=15
-                ) as client:
-                    response = await client.get("/api/v4/futures/usdt/tickers")
-                    response.raise_for_status()
-                    rows = response.json()
-            except (httpx.HTTPError, ValueError):
-                return cached
-            data: dict[str, dict[str, Any]] = {}
-            for row in rows:
-                symbol = str(row.get("contract", "")).replace("_", "")
-                data[symbol] = {
-                    "price": _number(row.get("last")),
-                    "change_24h": _number(row.get("change_percentage")),
-                    "volume_24h": _number(
-                        row.get("volume_24h_quote")
-                        or row.get("volume_24h_usd")
-                        or row.get("volume_24h")
-                    ),
-                    "high_24h": _number(row.get("high_24h")),
-                    "low_24h": _number(row.get("low_24h")),
-                }
-            self._market_cache = (time.monotonic() + 15, data)
-            return data
-
-
-def _number(value: Any) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
     root = (workspace or Path.cwd()).resolve()
     data = DashboardData(settings, root)
@@ -524,11 +233,10 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         data.listener = listener
         llm_client: LLMClient | None = None
         if settings.trading_api_key and settings.trading_api_secret:
-            data.trade_client = GateFuturesClient(
-                settings.trading_base_url,
-                settings.trading_api_key,
-                settings.trading_api_secret,
-                read_only=not settings.trading_enabled,
+            client_type = BinanceUsdmFuturesClient if settings.trading_exchange == "binance" else GateFuturesClient
+            data.trade_client = client_type(
+                settings.trading_base_url, settings.trading_api_key,
+                settings.trading_api_secret, read_only=not settings.trading_enabled,
             )
         if settings.llm_configured:
             llm_client = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_model)
@@ -542,7 +250,7 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         configured_chat = settings.tg_listen_chat.strip()
         chat_id = int(configured_chat) if configured_chat.lstrip('-').isdigit() else None
         for saved_message in store.tg_messages(limit=500, chat_id=chat_id):
-            record_channel_signal(store, settings.trading_env, dict(saved_message))
+            record_channel_signal(store, settings.trading_scope, dict(saved_message))
         if settings.tg_listen_enabled:
             try:
                 await listener.start()
@@ -570,7 +278,7 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
             store.close()
 
     app = FastAPI(
-        title="ICT Signal Monitor",
+        title="Telegram Auto Trade",
         docs_url=None,
         redoc_url=None,
         lifespan=lifespan,
@@ -582,31 +290,9 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
     async def index() -> FileResponse:
         return FileResponse(WEB_DIR / "index.html")
 
-    @app.get("/api/overview")
-    async def overview() -> dict[str, Any]:
-        result = await asyncio.to_thread(data.overview)
-        result["tg"] = data.tg_status()
-        return result
-
-    @app.get("/api/states")
-    async def states() -> list[dict[str, Any]]:
-        return await asyncio.to_thread(data.states)
-
-    @app.get("/api/signals")
-    async def signals(limit: int = Query(100, ge=1, le=500)) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(data.signals, limit)
-
     @app.get("/api/config")
     async def config() -> dict[str, Any]:
         return data.config()
-
-    @app.get("/api/logs")
-    async def logs(lines: int = Query(200, ge=20, le=1000)) -> dict[str, Any]:
-        return {"lines": await asyncio.to_thread(data.logs, lines)}
-
-    @app.get("/api/market")
-    async def market() -> dict[str, dict[str, Any]]:
-        return await data.market()
 
     @app.get("/api/tg/status")
     async def tg_status() -> dict[str, Any]:
@@ -639,12 +325,6 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         if settings.trading_enabled or settings.auto_trade_enabled:
             blockers.append('请先关闭 TRADING_ENABLED 和 AUTO_TRADE_ENABLED 并重启监控台')
         clear_allowed = not blockers and chat_id is not None and data.store is not None
-        try:
-            data.process.assert_stopped()
-            scanner_running = False
-        except MaintenanceError as exc:
-            scanner_running = True
-            blockers.append(str(exc))
         if data.store:
             blockers.extend(reset_blockers(data.store.connection))
         else:
@@ -652,7 +332,6 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         return {
             'trading_enabled': settings.trading_enabled,
             'auto_trade_enabled': settings.auto_trade_enabled,
-            'scanner_running': scanner_running,
             'listener_running': bool(data.listener and data.listener.running),
             'chat_id': chat_id,
             'history_count': data.store.tg_message_count(chat_id) if data.store and chat_id is not None else 0,
@@ -692,9 +371,7 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
                 if data.trader:
                     await data.trader.stop()
                 if action == 'reset':
-                    data.process.assert_stopped()
                     result = reset_database(data.store)
-                    data._market_cache = (0, {})
                 else:
                     result = clear_history(data.store, status['chat_id'])
                 if data.trader:
@@ -729,9 +406,9 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         return await _maintain('reset', request, payload)
 
     # ------------------------------------------------------------- trading
-    def _require_trade_client() -> GateFuturesClient:
+    def _require_trade_client() -> Any:
         if data.trade_client is None:
-            raise HTTPException(status_code=503, detail="当前 Gate 环境未配置完整的 API Key/Secret")
+            raise HTTPException(status_code=503, detail=f"当前 {settings.trading_exchange} 环境未配置完整的 API Key/Secret")
         return data.trade_client
 
     async def _require_real_trade_confirmation(request: Request) -> None:
@@ -753,7 +430,7 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
     def _audit(action: str, contract: str, payload: dict, order_id=None, status="success", message=None) -> None:
         if data.store is not None:
             data.store.record_trade_log(
-                settings.trading_env, action, contract, payload,
+                settings.trading_scope, action, contract, payload,
                 order_id=order_id, status=status, message=message,
             )
 
@@ -928,36 +605,21 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         _audit("cancel_price_order", "", {"order_id": order_id}, order_id=order_id)
         return result
 
-    @app.get('/api/trade/range-mode')
-    async def trade_range_mode() -> dict[str, str]:
-        stored = data.store.get_runtime_setting('auto_trade_range_mode') if data.store else None
-        return {'mode': stored or settings.auto_trade_range_mode}
-
-    @app.post('/api/trade/range-mode')
-    async def set_trade_range_mode(payload: dict = Body(...)) -> dict[str, str]:
-        mode = str(payload.get('mode', '')).lower()
-        if mode not in {'first', 'midpoint', 'split_ends'}:
-            raise HTTPException(status_code=400, detail='无效的区间入场模式')
-        if data.store is None:
-            raise HTTPException(status_code=503, detail='数据库尚未初始化')
-        data.store.set_runtime_setting('auto_trade_range_mode', mode)
-        return {'mode': mode}
-
     @app.get("/api/trade/records")
     async def trade_records(limit: int = Query(100, ge=1, le=500)) -> list[dict[str, Any]]:
         if data.store is None:
             return []
-        return data.store.channel_trade_records(settings.trading_env, limit)
+        return data.store.channel_trade_records(settings.trading_scope, limit)
 
     @app.get("/api/trade/records/page")
     async def trade_records_page(
         page: int = Query(1, ge=1),
         page_size: int = Query(20, ge=1, le=100),
     ) -> dict[str, Any]:
-        total = data.store.channel_trade_record_count(settings.trading_env) if data.store else 0
+        total = data.store.channel_trade_record_count(settings.trading_scope) if data.store else 0
         page = min(page, max(1, (total + page_size - 1) // page_size))
         items = data.store.channel_trade_records(
-            settings.trading_env, page_size, (page - 1) * page_size,
+            settings.trading_scope, page_size, (page - 1) * page_size,
         ) if data.store else []
         return {"items": items, "total": total, "page": page, "page_size": page_size}
 
@@ -970,7 +632,7 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         if data.store is None:
             raise HTTPException(status_code=503, detail="交易记录尚未初始化")
         ids = list(dict.fromkeys(ids))
-        deleted = data.store.delete_unsubmitted_channel_trade_records(settings.trading_env, ids)
+        deleted = data.store.delete_unsubmitted_channel_trade_records(settings.trading_scope, ids)
         deleted_set = set(deleted)
         return {"ok": True, "deleted_ids": deleted,
                 "skipped_ids": [record_id for record_id in ids if record_id not in deleted_set]}
@@ -980,7 +642,7 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         if data.store is None:
             raise HTTPException(status_code=503, detail="交易记录尚未初始化")
         deleted = data.store.delete_unsubmitted_channel_trade_record(
-            settings.trading_env,
+            settings.trading_scope,
             record_id,
         )
         if not deleted:
@@ -997,40 +659,6 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
     @app.get("/api/trade/log")
     async def trade_log(limit: int = Query(100, ge=1, le=500)) -> list[dict[str, Any]]:
         return data.trade_log(limit)
-
-    @app.post("/api/telegram/test")
-    async def telegram_test() -> dict[str, Any]:
-        try:
-            return await data.send_telegram_test()
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except (httpx.HTTPError, RuntimeError) as exc:
-            error_text = str(exc)
-            if isinstance(exc, RuntimeError) and error_text.startswith("Telegram API error "):
-                if "can't send messages to the bot" in error_text.lower():
-                    detail = (
-                        "Telegram 拒绝发送：TELEGRAM_CHAT_ID 指向了机器人账号。"
-                        "请改为接收消息的个人或群组 Chat ID；个人聊天需先向机器人发送 /start。"
-                    )
-                else:
-                    detail = f"Telegram 发送失败：{error_text}"
-            else:
-                detail = (
-                    "Telegram 发送失败，请检查网络、Bot Token、Chat ID，"
-                    "以及机器人是否已在目标聊天中启动"
-                )
-            raise HTTPException(status_code=502, detail=detail) from exc
-
-    @app.post("/api/scanner/{action}")
-    async def scanner_action(action: str) -> dict[str, Any]:
-        if action not in {"start", "stop", "restart"}:
-            raise HTTPException(status_code=404, detail="Unknown scanner action")
-        try:
-            async with data._maintenance_lock:
-                method = getattr(data.process, action)
-                return await asyncio.to_thread(method)
-        except RuntimeError as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     return app
 

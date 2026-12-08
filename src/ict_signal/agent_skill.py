@@ -16,7 +16,8 @@ MESSAGE_LIMIT = 12000
 _TRADE_FIELDS = (
     "fingerprint", "message_id", "contract", "direction", "status", "state",
     "filled_size", "requested_size", "entry_price", "stop_price", "tp1_price",
-    "take_profits", "tp1_filled", "error",
+    "take_profits", "tp1_filled", "error", "pending_order_id",
+    "pending_action", "pending_reduce_size", "previous_size",
 )
 _POSITION_FIELDS = ("contract", "size", "entry_price", "mark_price", "mode", "error")
 _MESSAGE_FIELDS = ("message_id", "reply_to_message_id", "sent_ts", "sender_id", "sender_name", "text")

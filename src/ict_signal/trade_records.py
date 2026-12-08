@@ -6,6 +6,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from .trading import explain_trading_error
+
 _NUM = r"\d+(?:\.\d+)?"
 
 
@@ -13,8 +15,11 @@ def extract_signal_preview(text: str) -> dict[str, Any] | None:
     """Recognize explicit channel templates for display ONLY, never for execution."""
     symbol = re.search(r"#([A-Za-z0-9]+)\b", text) or re.search(
         r"(?:交易币种|交易幣種)\s*[:：]\s*([A-Za-z0-9]+)", text)
-    entry = re.search(r"(?:入场位|入場位|进场点位|進場點位)\s*[:：]\s*(" + _NUM +
-                      r")(?:\s*[-–—~～至]\s*(" + _NUM + r"))?", text)
+    entry = re.search(
+        r"(?:入场位|入場位|进场点位|進場點位)\s*[:：]\s*(" + _NUM +
+        r")(?:\s*[-–—~～至]\s*(" + _NUM + r")|\s*±\s*(" + _NUM + r"))?",
+        text,
+    )
     stop = re.search(r"(?:止损位|止損位)\s*[:：]\s*(" + _NUM + r")", text)
     targets = re.search(r"(?:目标位|目標位|止盈位)\s*[:：]\s*([^\n]+)", text)
     if not symbol or not entry or not stop or not targets:
@@ -25,7 +30,10 @@ def extract_signal_preview(text: str) -> dict[str, Any] | None:
     direction = 'long' if long_side and not short_side else 'short' if short_side and not long_side else ''
     if not long_side and not short_side:
         return None
-    prices = [float(entry[1]), float(entry[2] or entry[1])]
+    first = float(entry[1])
+    second = float(entry[2]) if entry[2] else first
+    midpoint = (first + second) / 2
+    price_tolerance = float(entry[3]) if entry[3] else None
     tp = [float(value) for value in re.findall(_NUM, targets[1])]
     leverage = re.search(r"(" + _NUM + r")\s*[xX倍]", text)
     percent_line = re.search(r"(?:杠杆\+仓位|槓桿\+倉位|仓位占比|倉位佔比|仓位|倉位)\s*[:：]\s*([^\n]+)", text)
@@ -37,9 +45,10 @@ def extract_signal_preview(text: str) -> dict[str, Any] | None:
     return {
         'signal_code': code[1] if code else None,
         'contract': contract, 'direction': direction, 'action': 'open',
-        'order_type': 'limit' if entry[2] or re.search(r'限[价價]|挂[单單]', text) else None,
-        'entry_min': min(prices), 'entry_max': max(prices),
-        'price': prices[0] if prices[0] == prices[1] else None,
+        'order_type': 'market' if re.search(r'市价|市價|立即|现价|現價', text) else 'limit',
+        'entry_min': min(first, second), 'entry_max': max(first, second),
+        'price': midpoint,
+        'price_tolerance': price_tolerance,
         'sl': float(stop[1]), 'take_profits': tp,
         'leverage': int(float(leverage[1])) if leverage and float(leverage[1]).is_integer() else None,
         'position_pct': min(float(pct[1]), float(pct[2] or pct[1])) if pct else None,
@@ -87,18 +96,32 @@ def trade_record_view(row: dict, decision: dict | None, managed: dict | None) ->
         status = decision['status']
         view['recognition_status'] = 'error' if status == 'error' and not intent else 'review' if status == 'review' else 'identified' if intent else 'processing'
         view['execution_status'] = {'identified': 'not_submitted', 'ignored': 'not_submitted', 'processing': 'not_submitted'}.get(status, status)
-        view['reason'] = result.get('reason') or result.get('error') or view['reason']
+        view['reason'] = explain_trading_error(result.get('reason') or result.get('error') or view['reason'])
     if managed:
         view['execution_status'] = managed.get('status', view['execution_status'])
         view['entry_order_id'] = managed.get('entry_order_id')
         view['requested_size'] = managed.get('requested_size')
         view['filled_size'] = managed.get('entry_filled_size', managed.get('filled_size'))
-        view['reason'] = managed.get('error') or view['reason']
+        view['reason'] = explain_trading_error(managed.get('error') or view['reason'])
         requested, filled = view['requested_size'] or 0, view['filled_size'] or 0
         if view['entry_order_id']:
             view['fill_status'] = 'filled' if requested > 0 and filled >= requested else 'partial' if filled > 0 else 'unfilled'
         if managed.get('status') == 'unknown' or (managed.get('status') == 'closed' and 'entry_filled_size' not in managed):
             view['fill_status'] = 'unknown'
+        # Legacy cancelled entries predate entry_filled_size; their terminal phase
+        # still distinguishes a zero-fill cancellation from a closed position.
+        if (managed.get('status') == 'closed'
+                and managed.get('state') in {'entry_cancelled', 'range_unfilled'}
+                and not filled and view['entry_order_id']):
+            view['execution_status'] = 'cancelled'
+            view['fill_status'] = 'unfilled'
+            view['filled_size'] = 0
+            view['reason'] = managed.get('error') or '入场委托已结束，未成交'
+            if managed.get('cancel_requested'):
+                view['reason'] = '入场限价单被旧版 5 分钟超时规则自动撤销，未成交'
     elif result.get('status') == 'unknown':
         view['fill_status'] = 'unknown'
+    if not view['entry_order_id'] and 'CONTRACT_NOT_FOUND' in view['reason']:
+        environment = '模拟盘' if view['env'] == 'demo' or view['env'].endswith(':demo') else '真实盘'
+        view['reason'] = f"Gate {environment}不支持合约 {view.get('contract') or ''}，未提交订单（CONTRACT_NOT_FOUND）"
     return view
