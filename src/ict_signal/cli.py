@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import getpass
 import logging
+import sqlite3
 from pathlib import Path
 
 from .config import Settings
@@ -28,6 +29,9 @@ def _parser() -> argparse.ArgumentParser:
         "tg-chats", help="List Telegram groups the signed-in account has joined"
     )
     chats.add_argument("--limit", type=int, default=100)
+    subparsers.add_parser(
+        "reset-local-data", help="Back up and reset local channel and trading records"
+    )
     parser.set_defaults(command="dashboard")
     return parser
 
@@ -39,6 +43,44 @@ def _configure_logging(level: str) -> None:
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("telethon").setLevel(logging.WARNING)
+
+
+def _reset_local_data(settings: Settings) -> None:
+    """Run the same guarded SQLite reset used by the local dashboard."""
+    from .maintenance import MaintenanceError, reset_blockers, reset_database
+    from .storage import SignalStore
+
+    if settings.trading_enabled or settings.auto_trade_enabled:
+        raise SystemExit("重置已阻止：请先关闭 TRADING_ENABLED 和 AUTO_TRADE_ENABLED。")
+    try:
+        store = SignalStore(settings.database_path)
+    except (sqlite3.Error, OSError) as exc:
+        raise SystemExit(f"无法打开本地数据库：{type(exc).__name__}") from None
+    try:
+        blockers = reset_blockers(store.connection)
+        if blockers:
+            raise SystemExit("重置已阻止：" + "；".join(blockers))
+        print(f"本地数据库：{store.path.resolve()}")
+        print("此操作会清空本地频道消息、Agent 决策、交易信号/日志、受管订单和操作记录。")
+        print("不会操作交易所，不会撤单或平仓，也不会删除 .env、密钥或 Telegram 登录会话。")
+        print("先停止正在运行的监控台，并自行确认交易所没有需要继续跟踪的订单或持仓。")
+        confirmation = input("输入“我已停止监控台并确认重置数据库”继续：").strip()
+        if confirmation != "我已停止监控台并确认重置数据库":
+            raise SystemExit("确认文字不匹配，未执行重置。")
+        result = reset_database(store)
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit("未完成确认，未执行重置。") from None
+    except MaintenanceError as exc:
+        raise SystemExit(f"重置已阻止：{exc}") from None
+    except (sqlite3.Error, OSError) as exc:
+        raise SystemExit(f"备份或数据库操作失败，未完成重置：{type(exc).__name__}") from None
+    finally:
+        store.close()
+
+    print("本地业务数据已清空：")
+    for table, count in result["deleted_counts"].items():
+        print(f"  {table}: {count}")
+    print(f"备份文件：{(settings.database_path.resolve().parent / 'backups' / result['backup_file'])}")
 
 
 def _telegram_client(settings: Settings):
@@ -131,6 +173,8 @@ def main() -> None:
         asyncio.run(_tg_login(settings, args.phone))
     elif args.command == "tg-chats":
         asyncio.run(_tg_chats(settings, args.limit))
+    elif args.command == "reset-local-data":
+        _reset_local_data(settings)
 
 
 if __name__ == "__main__":

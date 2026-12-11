@@ -8,16 +8,19 @@ from typing import Any
 import httpx
 
 from .trading import TradeIntent
+from .trade_records import parse_entry_range
 from .agent_skill import MESSAGE_LIMIT, compact_context, load_channel_skill, skill_version
 
 SYSTEM_PROMPT = load_channel_skill()
 
-_ACTIONS = {"open", "add", "reduce", "close", "cancel", "move_stop", "ignore", "review"}
+_ACTIONS = {"open", "add", "reduce", "close", "cancel", "move_stop", "ignore", "review",
+            "early_reduce", "partial_and_breakeven", "take_profit_step", "update_params", "close_all"}
 _FIELDS = {
     "is_trading", "action", "contract", "direction", "size", "price", "tp", "sl",
     "confidence", "leverage", "position_pct", "position_pct_max", "order_type",
     "take_profits", "reduce_pct", "move_sl_to_entry", "target_fingerprint",
     "target_message_id", "price_tolerance", "requires_review", "reason", "entry_min", "entry_max",
+    "tp_level_reached", "close_ratio", "move_sl_to",
 }
 _FENCE = re.compile(r"\A```(?:json)?\s*\n?(.*?)\n?```\Z", re.DOTALL)
 
@@ -146,6 +149,8 @@ class LLMClient:
             raise LLMError("Message is too long for automatic processing; manual review required")
         try:
             request_context = compact_context(context)
+            if request_context.get("reply_to_message_id") and not request_context.get("reply_context_complete"):
+                raise LLMError("Reply requires the original signal and current exchange position")
             original = json.dumps({"message": text, "context": context or {}}, ensure_ascii=False, allow_nan=False)
             envelope = json.dumps({"message": text, "context": request_context}, ensure_ascii=False,
                                   allow_nan=False, separators=(",", ":"))
@@ -203,7 +208,7 @@ class LLMClient:
         is_trading = _boolean(data, "is_trading")
         review = _boolean(data, "requires_review")
         move_to_entry = _boolean(data, "move_sl_to_entry")
-        action = _optional_string(data, "action") or "ignore"
+        action = (_optional_string(data, "action") or "ignore").lower()
         if action not in _ACTIONS:
             raise LLMError("Invalid trading action")
         direction = _optional_string(data, "direction") or ""
@@ -216,6 +221,25 @@ class LLMClient:
             raise LLMError("Invalid order type")
         numbers = {field: _number(data.get(field), field) for field in ("size", "price", "tp", "sl", "price_tolerance", "entry_min", "entry_max")}
         percentages = {field: _number(data.get(field), field, maximum=100) for field in ("position_pct", "position_pct_max", "reduce_pct")}
+        ratio = _number(data.get("close_ratio"), "close_ratio", maximum=1)
+        level = data.get("tp_level_reached")
+        if level is not None and (type(level) is not int or not 1 <= level <= 100):
+            raise LLMError("tp_level_reached must be a positive integer or null")
+        move_sl_to = _optional_string(data, "move_sl_to") or "NONE"
+        if move_sl_to not in {"BREAKEVEN", "TP1", "NONE"}:
+            raise LLMError("Invalid stop destination")
+        move_to_entry = move_to_entry or move_sl_to == "BREAKEVEN"
+        if action in {"early_reduce", "partial_and_breakeven"}:
+            # Stage quantities are a local policy, never model-proposed percentages.
+            action = "early_reduce"
+            ratio, percentages["reduce_pct"] = 0.8, 80.0
+            move_to_entry, move_sl_to = True, "BREAKEVEN"
+        if action == "open":
+            lower, upper = parse_entry_range(raw)
+            if lower is not None and upper is not None:
+                if lower <= 0 or not math.isfinite(lower) or not math.isfinite(upper):
+                    raise LLMError("Entry range must contain finite positive prices")
+                numbers.update(entry_min=lower, entry_max=upper, price=(lower + upper) / 2)
         confidence = _number(data.get("confidence", 0), "confidence", maximum=1)
         leverage = data.get("leverage")
         if leverage is not None and (type(leverage) is not int or leverage < 1):
@@ -233,6 +257,8 @@ class LLMClient:
         reason = _optional_string(data, "reason") or ""
         allowed = _targets(context)
         issues: list[str] = []
+        if context and context.get("reply_to_message_id") and action == "open":
+            issues.append("A reply cannot reopen the original signal")
         if fingerprint is not None and fingerprint not in allowed:
             issues.append("Target fingerprint was not supplied in context")
             fingerprint = None
@@ -245,7 +271,7 @@ class LLMClient:
                 issues.append("Contract is missing")
             if action == "open" and not direction:
                 issues.append("Opening direction is missing")
-            if action in {"add", "reduce", "close", "cancel", "move_stop"} and fingerprint is None:
+            if action in _ACTIONS - {"open", "ignore", "review"} and fingerprint is None:
                 issues.append("Follow-up target is unresolved")
             if action == "reduce" and numbers["size"] is None and percentages["reduce_pct"] is None:
                 issues.append("Reduction amount is missing")
@@ -275,4 +301,5 @@ class LLMClient:
             take_profits=take_profits, move_sl_to_entry=move_to_entry,
             target_fingerprint=fingerprint, target_message_id=message_id,
             requires_review=review, reason=reason, **numbers, **percentages,
+            tp_level_reached=level, close_ratio=ratio, move_sl_to=move_sl_to,
         )

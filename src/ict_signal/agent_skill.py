@@ -17,10 +17,14 @@ _TRADE_FIELDS = (
     "fingerprint", "message_id", "contract", "direction", "status", "state",
     "filled_size", "requested_size", "entry_price", "stop_price", "tp1_price",
     "take_profits", "tp1_filled", "error", "pending_order_id",
-    "pending_action", "pending_reduce_size", "previous_size",
+    "pending_action", "pending_reduce_size", "pending_submitted_at", "pending_order_status",
+    "pending_order_left", "previous_size",
+    "lifecycle", "breakeven_done", "last_processed_reply_id", "tp_level_reached", "margin_mode",
+    "first_reduce_done", "second_reduce_done", "initial_position_size", "pending_reduce_stage",
 )
-_POSITION_FIELDS = ("contract", "size", "entry_price", "mark_price", "mode", "error")
-_MESSAGE_FIELDS = ("message_id", "reply_to_message_id", "sent_ts", "sender_id", "sender_name", "text")
+_POSITION_FIELDS = ("contract", "size", "entry_price", "mark_price", "mode", "error",
+                    "pos_margin_mode", "leverage", "cross_leverage_limit")
+_MESSAGE_FIELDS = ("message_id", "reply_to_message_id", "sent_ts", "edited_ts", "sender_id", "sender_name", "text")
 
 
 @lru_cache(maxsize=1)
@@ -85,5 +89,12 @@ def compact_context(context: dict[str, Any] | None) -> dict[str, Any]:
     if recent:
         result["history"] = [_message(row) for row in recent]
     if isinstance(reply, dict):
-        result["reply"] = _message(reply)
+        result["reply"] = _select(reply, _MESSAGE_FIELDS)
+    original = context.get("original_signal")
+    if isinstance(original, dict):
+        result["original_signal"] = _select(original, _MESSAGE_FIELDS)
+    if "reply_context_complete" in context:
+        result["reply_context_complete"] = context["reply_context_complete"]
+    if "positions_available" in context:
+        result["positions_available"] = context["positions_available"]
     return result

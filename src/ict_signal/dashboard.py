@@ -20,7 +20,6 @@ from .config import Settings
 from .storage import SignalStore
 from .tg_listener import TelegramGroupListener, session_file
 from .trading import GateFuturesClient, TradingError, contract_name, symbol_name, explain_trading_error
-from .binance_trading import BinanceUsdmFuturesClient
 from .managed_execution import ManagedTradeExecutor
 from .llm import LLMClient
 from .autotrade import MessageTrader
@@ -87,6 +86,7 @@ class DashboardData:
             "enabled": settings.trading_enabled,
             "exchange": settings.trading_exchange,
             "env": settings.trading_env,
+            "margin_mode": "cross",
             "base_url": settings.trading_base_url,
             "key_configured": bool(settings.trading_api_key and settings.trading_api_secret),
             "account_read_enabled": bool(settings.trading_api_key and settings.trading_api_secret),
@@ -112,7 +112,12 @@ class DashboardData:
         for row in rows:
             if row.get("error"):
                 row["error"] = explain_trading_error(row["error"])
-        decisions = self.store.recent_agent_decisions(scope) if self.store else []
+        configured_chat = settings.tg_listen_chat.strip()
+        chat_id = int(configured_chat) if configured_chat.lstrip("-").isdigit() else None
+        if chat_id is None and self.listener is not None:
+            chat_id = self.listener.status().get("chat_id")
+        decisions = self.store.recent_agent_decisions(scope, chat_id=chat_id) if self.store else []
+        managed_by_message = {(row.get("chat_id"), row.get("message_id")): row for row in rows}
         trader_status = self.trader.status() if self.trader else None
         if trader_status and trader_status.get("last_error"):
             trader_status["last_error"] = explain_trading_error(trader_status["last_error"])
@@ -121,29 +126,44 @@ class DashboardData:
                 result = json.loads(decision.get("result") or "{}")
             except (TypeError, ValueError):
                 continue
+            if not isinstance(result, dict):
+                continue
+            managed = managed_by_message.get((decision.get("chat_id"), decision.get("message_id")))
+            if managed is not None:
+                decision["initial_status"] = decision["status"]
+                decision["status"] = managed["status"]
+                result.update(status=managed["status"], state=managed)
+                result.pop("error", None)
+                result.pop("reason", None)
+                if managed.get("error"):
+                    result["reason"] = managed["error"]
+                decision["result"] = json.dumps(result, ensure_ascii=False)
             if isinstance(result, dict) and (result.get("error") or result.get("reason")):
                 key = "error" if result.get("error") else "reason"
                 result[key] = explain_trading_error(result[key])
                 decision["result"] = json.dumps(result, ensure_ascii=False)
         if trader_status is not None and not trader_status.get("last_error"):
             for decision in decisions:
-                if decision.get("status") not in {"error", "review", "unknown"}:
+                if decision.get("status") in {"ignored", "processing"}:
                     continue
+                if decision.get("status") not in {"error", "review", "unknown"}:
+                    break
                 try:
                     result = json.loads(decision.get("result") or "{}")
                 except (TypeError, ValueError):
                     continue
                 if isinstance(result, dict) and (result.get("error") or result.get("reason")):
-                    trader_status["last_error"] = explain_trading_error(
+                    trader_status["last_error"] = f"#{decision['message_id']} · " + explain_trading_error(
                         result.get("error") or result.get("reason")
                     )
                     break
         return {
             "enabled": settings.auto_trade_enabled,
+            "trading_exchange": settings.trading_exchange,
             "trading_env": settings.trading_env,
             "llm_configured": settings.llm_configured,
             "trader": trader_status,
-            "open_trades": [row for row in rows if row["status"] != "closed"],
+            "open_trades": [row for row in rows if row["status"] not in {"closed", "missed"}],
             "decisions": decisions,
         }
 
@@ -233,8 +253,7 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         data.listener = listener
         llm_client: LLMClient | None = None
         if settings.trading_api_key and settings.trading_api_secret:
-            client_type = BinanceUsdmFuturesClient if settings.trading_exchange == "binance" else GateFuturesClient
-            data.trade_client = client_type(
+            data.trade_client = GateFuturesClient(
                 settings.trading_base_url, settings.trading_api_key,
                 settings.trading_api_secret, read_only=not settings.trading_enabled,
             )
@@ -486,13 +505,21 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         client = _require_trade_client()
         contract = contract_name(str(payload.get("contract", "")))
         try:
+            size = float(payload.get("size", 0))
+            reduce_only = bool(payload.get("reduce_only", False))
+            close = bool(payload.get("close", False))
+            if not reduce_only and not close:
+                leverage = payload.get("leverage", settings.auto_trade_leverage)
+                if type(leverage) is not int or not 1 <= leverage <= settings.auto_trade_max_leverage:
+                    raise ValueError("杠杆必须为本地上限内的正整数")
+                await client.set_leverage(contract, leverage)
             result = await client.place_order(
                 contract,
-                float(payload.get("size", 0)),
+                size,
                 price=payload.get("price", "0"),
                 tif=payload.get("tif", "ioc"),
-                reduce_only=bool(payload.get("reduce_only", False)),
-                close=bool(payload.get("close", False)),
+                reduce_only=reduce_only,
+                close=close,
                 text=payload.get("text", "t-ict"),
             )
         except TradingError as exc:
@@ -648,7 +675,7 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         if not deleted:
             raise HTTPException(
                 status_code=409,
-                detail="只能删除未提交或执行失败且没有受管订单的消息处理记录",
+                detail="只能删除未提交、明确失败或尚无受管订单的复核记录",
             )
         return {"ok": True, "id": record_id}
 

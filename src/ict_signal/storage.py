@@ -146,6 +146,16 @@ class SignalStore:
         columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(agent_decisions)")}
         if "llm_metadata" not in columns:
             self.connection.execute("ALTER TABLE agent_decisions ADD COLUMN llm_metadata TEXT")
+        for row in self.connection.execute("SELECT env,fingerprint,state FROM managed_trades").fetchall():
+            state = json.loads(row["state"])
+            if "first_reduce_done" not in state or "second_reduce_done" not in state:
+                # Legacy TP1 fills must not be reduced a second time after upgrade.
+                state.setdefault("first_reduce_done", state.get("tp1_filled") is True)
+                state.setdefault("second_reduce_done", False)
+                self.connection.execute(
+                    "UPDATE managed_trades SET state=? WHERE env=? AND fingerprint=?",
+                    (json.dumps(state, ensure_ascii=False), row["env"], row["fingerprint"]),
+                )
         self.connection.commit()
 
     def tg_messages(
@@ -456,7 +466,13 @@ class SignalStore:
             view = trade_record_view(dict(row), dict(decision) if decision else None,
                                      json.loads(state['state']) if state else None)
             view['can_delete'] = (
-                row['execution_status'] in {'not_submitted', 'error'}
+                (
+                    view['execution_status'] in {'not_submitted', 'error'}
+                    or (
+                        view['execution_status'] == 'review'
+                        and view['fill_status'] == 'not_submitted'
+                    )
+                )
                 and not row['has_managed_trade']
             )
             results.append(view)
@@ -472,7 +488,17 @@ class SignalStore:
             return []
         placeholders = ','.join('?' for _ in record_ids)
         eligible = f'''env=? AND id IN ({placeholders})
-            AND execution_status IN ('not_submitted','error')
+            AND (
+                execution_status IN ('not_submitted','error')
+                OR (
+                    execution_status='review'
+                    AND EXISTS (SELECT 1 FROM agent_decisions d
+                        WHERE d.env=channel_trade_records.env
+                        AND d.chat_id=channel_trade_records.chat_id
+                        AND d.message_id=channel_trade_records.message_id
+                        AND d.status='review')
+                )
+            )
             AND NOT EXISTS (SELECT 1 FROM managed_trades m
                 WHERE m.env=channel_trade_records.env
                 AND m.chat_id=channel_trade_records.chat_id
@@ -503,6 +529,8 @@ class SignalStore:
         return [json.loads(row["state"]) for row in self.connection.execute(query, params)]
 
     def save_managed_trade(self, env: str, state: dict) -> None:
+        state.setdefault("first_reduce_done", False)
+        state.setdefault("second_reduce_done", False)
         self.connection.execute(
             """INSERT INTO managed_trades(env, fingerprint, chat_id, message_id,
                 contract, direction, status, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -535,11 +563,17 @@ class SignalStore:
         )
         self.connection.commit()
 
-    def recent_agent_decisions(self, env: str, limit: int = 100) -> list[dict]:
-        return [dict(row) for row in self.connection.execute(
-            "SELECT * FROM agent_decisions WHERE env=? ORDER BY updated_at DESC LIMIT ?",
-            (env, limit),
-        )]
+    def recent_agent_decisions(
+        self, env: str, limit: int = 100, *, chat_id: int | None = None,
+    ) -> list[dict]:
+        query = "SELECT * FROM agent_decisions WHERE env=?"
+        params: list = [env]
+        if chat_id is not None:
+            query += " AND chat_id=?"
+            params.append(chat_id)
+        query += " ORDER BY updated_at DESC, message_id DESC LIMIT ?"
+        params.append(limit)
+        return [dict(row) for row in self.connection.execute(query, params)]
 
     def claim_trade_operation(self, env: str, key: str, action: str,
                               contract: str, request: dict) -> bool:
@@ -568,6 +602,15 @@ class SignalStore:
         result["request"] = json.loads(result["request"])
         result["response"] = json.loads(result["response"]) if result["response"] else None
         return result
+
+    def trade_operations_for(self, env: str, fingerprint: str, action: str) -> list[dict]:
+        prefix = fingerprint + ":"
+        rows = self.connection.execute(
+            'SELECT operation_key FROM trade_operations WHERE env=? AND action=? '
+            'AND substr(operation_key,1,?)=? ORDER BY rowid DESC',
+            (env, action, len(prefix), prefix),
+        ).fetchall()
+        return [self.trade_operation(env, row['operation_key']) for row in rows]
 
     def close(self) -> None:
         self.connection.close()

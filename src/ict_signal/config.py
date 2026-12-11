@@ -40,7 +40,6 @@ class Settings:
     tg_session_path: Path = Path("data/tg_listener.session")
     tg_proxy: str = ""
     trading_enabled: bool = False
-    trading_exchange: str = "gate"
     trading_env: str = "demo"
     gate_demo_api_key: str = ""
     gate_demo_api_secret: str = ""
@@ -48,12 +47,6 @@ class Settings:
     gate_real_api_secret: str = ""
     gate_demo_base_url: str = "https://fx-api-testnet.gateio.ws/api/v4"
     gate_real_base_url: str = "https://api.gateio.ws/api/v4"
-    binance_demo_api_key: str = ""
-    binance_demo_api_secret: str = ""
-    binance_real_api_key: str = ""
-    binance_real_api_secret: str = ""
-    binance_demo_base_url: str = "https://testnet.binancefuture.com"
-    binance_real_base_url: str = "https://fapi.binance.com"
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
@@ -73,6 +66,7 @@ class Settings:
     auto_trade_min_confidence: float = 0.9
     auto_trade_tp1_reduce_pct: float = 80.0
     auto_trade_monitor_seconds: int = 3
+    auto_trade_reduce_timeout_seconds: int = 30
     log_level: str = "INFO"
 
     @classmethod
@@ -89,7 +83,6 @@ class Settings:
             ),
             tg_proxy=os.getenv("TG_PROXY", "").strip(),
             trading_enabled=_bool("TRADING_ENABLED", False),
-            trading_exchange=os.getenv("TRADING_EXCHANGE", "gate").strip().lower(),
             trading_env=os.getenv("TRADING_ENV", "demo").strip().lower(),
             gate_demo_api_key=os.getenv("GATE_DEMO_API_KEY", "").strip(),
             gate_demo_api_secret=os.getenv("GATE_DEMO_API_SECRET", "").strip(),
@@ -100,16 +93,6 @@ class Settings:
             ).rstrip("/"),
             gate_real_base_url=os.getenv(
                 "GATE_REAL_BASE_URL", "https://api.gateio.ws/api/v4"
-            ).rstrip("/"),
-            binance_demo_api_key=os.getenv("BINANCE_DEMO_API_KEY", "").strip(),
-            binance_demo_api_secret=os.getenv("BINANCE_DEMO_API_SECRET", "").strip(),
-            binance_real_api_key=os.getenv("BINANCE_REAL_API_KEY", "").strip(),
-            binance_real_api_secret=os.getenv("BINANCE_REAL_API_SECRET", "").strip(),
-            binance_demo_base_url=os.getenv(
-                "BINANCE_DEMO_BASE_URL", "https://testnet.binancefuture.com"
-            ).rstrip("/"),
-            binance_real_base_url=os.getenv(
-                "BINANCE_REAL_BASE_URL", "https://fapi.binance.com"
             ).rstrip("/"),
             llm_base_url=os.getenv("LLM_BASE_URL", "").strip().rstrip("/"),
             llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
@@ -129,6 +112,7 @@ class Settings:
             auto_trade_min_confidence=_optional_float("AUTO_TRADE_MIN_CONFIDENCE", 0.9),
             auto_trade_tp1_reduce_pct=_optional_float("AUTO_TRADE_TP1_REDUCE_PCT", 80.0),
             auto_trade_monitor_seconds=_optional_int("AUTO_TRADE_MONITOR_SECONDS", 3),
+            auto_trade_reduce_timeout_seconds=_optional_int("AUTO_TRADE_REDUCE_TIMEOUT_SECONDS", 30),
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
         )
         settings.validate()
@@ -136,8 +120,6 @@ class Settings:
 
     @property
     def trading_base_url(self) -> str:
-        if self.trading_exchange == "binance":
-            return self.binance_demo_base_url if self.trading_env == "demo" else self.binance_real_base_url
         return (
             self.gate_demo_base_url
             if self.trading_env == "demo"
@@ -146,12 +128,14 @@ class Settings:
 
     @property
     def trading_scope(self) -> str:
-        return self.trading_env if self.trading_exchange == "gate" else f"{self.trading_exchange}:{self.trading_env}"
+        return self.trading_env
+
+    @property
+    def trading_exchange(self) -> str:
+        return "gate"
 
     @property
     def trading_api_key(self) -> str:
-        if self.trading_exchange == "binance":
-            return self.binance_demo_api_key if self.trading_env == "demo" else self.binance_real_api_key
         return (
             self.gate_demo_api_key
             if self.trading_env == "demo"
@@ -160,8 +144,6 @@ class Settings:
 
     @property
     def trading_api_secret(self) -> str:
-        if self.trading_exchange == "binance":
-            return self.binance_demo_api_secret if self.trading_env == "demo" else self.binance_real_api_secret
         return (
             self.gate_demo_api_secret
             if self.trading_env == "demo"
@@ -189,8 +171,6 @@ class Settings:
             )
         if self.trading_env not in {"demo", "real"}:
             raise ValueError("TRADING_ENV must be 'demo' or 'real'")
-        if self.trading_exchange not in {"gate", "binance"}:
-            raise ValueError("TRADING_EXCHANGE must be 'gate' or 'binance'")
         if self.gate_demo_base_url not in {
             "https://fx-api-testnet.gateio.ws/api/v4",
             "https://api-testnet.gateapi.io/api/v4",
@@ -198,13 +178,6 @@ class Settings:
             raise ValueError("GATE_DEMO_BASE_URL must use Gate TestNet")
         if self.gate_real_base_url != "https://api.gateio.ws/api/v4":
             raise ValueError("GATE_REAL_BASE_URL must use Gate production")
-        if self.binance_demo_base_url not in {
-            "https://testnet.binancefuture.com",
-            "https://demo-fapi.binance.com",
-        }:
-            raise ValueError("BINANCE_DEMO_BASE_URL must use Binance Futures Testnet or Demo Trading")
-        if self.binance_real_base_url != "https://fapi.binance.com":
-            raise ValueError("BINANCE_REAL_BASE_URL must use Binance USD-M Futures production")
         if self.trading_enabled and not (self.trading_api_key and self.trading_api_secret):
             raise ValueError(
                 f"TRADING_ENABLED=true requires API key/secret for the {self.trading_env} environment"
@@ -227,6 +200,8 @@ class Settings:
             raise ValueError("AUTO_TRADE_TP1_REDUCE_PCT is fixed at 80 for this strategy")
         if not 1 <= self.auto_trade_monitor_seconds <= 60:
             raise ValueError("AUTO_TRADE_MONITOR_SECONDS must be between 1 and 60")
+        if not 1 <= self.auto_trade_reduce_timeout_seconds <= 3600:
+            raise ValueError("AUTO_TRADE_REDUCE_TIMEOUT_SECONDS must be between 1 and 3600")
         if self.auto_trade_enabled:
             if self.trading_env == "real" and not self.auto_trade_real_enabled:
                 raise ValueError("Real-environment auto trading requires AUTO_TRADE_REAL_ENABLED=true")

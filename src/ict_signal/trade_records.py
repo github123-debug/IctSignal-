@@ -11,9 +11,32 @@ from .trading import explain_trading_error
 _NUM = r"\d+(?:\.\d+)?"
 
 
+def parse_entry_range(text: str) -> tuple[float | None, float | None]:
+    """Parse an entry price or a symmetric ``base +/- offset`` range.
+
+    This helper is deliberately limited to extraction.  It does not decide
+    whether a signal is executable or which side of the market is intended.
+    """
+    match = re.search(
+        r"(?:入场位|入場位|进场点位|進場點位)\s*[:：]\s*"
+        rf"({_NUM})\s*(?:(?:[-–—~～至])\s*({_NUM})|±\s*({_NUM}))?",
+        text,
+    )
+    if not match:
+        return None, None
+    base = float(match.group(1))
+    if match.group(3) is not None:
+        offset = float(match.group(3))
+        return round(base - offset, 6), round(base + offset, 6)
+    if match.group(2) is not None:
+        low, high = float(match.group(2)), base
+        return round(min(low, high), 6), round(max(low, high), 6)
+    return base, base
+
+
 def extract_signal_preview(text: str) -> dict[str, Any] | None:
     """Recognize explicit channel templates for display ONLY, never for execution."""
-    symbol = re.search(r"#([A-Za-z0-9]+)\b", text) or re.search(
+    symbol = re.search(r"#\s*([A-Za-z0-9]+)\b", text) or re.search(
         r"(?:交易币种|交易幣種)\s*[:：]\s*([A-Za-z0-9]+)", text)
     entry = re.search(
         r"(?:入场位|入場位|进场点位|進場點位)\s*[:：]\s*(" + _NUM +
@@ -25,14 +48,13 @@ def extract_signal_preview(text: str) -> dict[str, Any] | None:
     if not symbol or not entry or not stop or not targets:
         return None
     # Conflicting directions are a review record, not a guessed side.
-    long_side = bool(re.search(r"(?:多单|多單|做多|#\w+\s*多)", text))
-    short_side = bool(re.search(r"(?:空单|空單|沽空|做空|#\w+\s*空)", text))
+    long_side = bool(re.search(r"(?:多单|多單|做多|#\s*\w+\s*多)", text))
+    short_side = bool(re.search(r"(?:空单|空單|沽空|做空|#\s*\w+\s*空)", text))
     direction = 'long' if long_side and not short_side else 'short' if short_side and not long_side else ''
     if not long_side and not short_side:
         return None
-    first = float(entry[1])
-    second = float(entry[2]) if entry[2] else first
-    midpoint = (first + second) / 2
+    low, high = parse_entry_range(text)
+    midpoint = (low + high) / 2
     price_tolerance = float(entry[3]) if entry[3] else None
     tp = [float(value) for value in re.findall(_NUM, targets[1])]
     leverage = re.search(r"(" + _NUM + r")\s*[xX倍]", text)
@@ -46,7 +68,7 @@ def extract_signal_preview(text: str) -> dict[str, Any] | None:
         'signal_code': code[1] if code else None,
         'contract': contract, 'direction': direction, 'action': 'open',
         'order_type': 'market' if re.search(r'市价|市價|立即|现价|現價', text) else 'limit',
-        'entry_min': min(first, second), 'entry_max': max(first, second),
+        'entry_min': low, 'entry_max': high,
         'price': midpoint,
         'price_tolerance': price_tolerance,
         'sl': float(stop[1]), 'take_profits': tp,
@@ -94,7 +116,7 @@ def trade_record_view(row: dict, decision: dict | None, managed: dict | None) ->
             'entry_order_id': None, 'reason': row.get('reason') or ''}
     if decision:
         status = decision['status']
-        view['recognition_status'] = 'error' if status == 'error' and not intent else 'review' if status == 'review' else 'identified' if intent else 'processing'
+        view['recognition_status'] = 'error' if status == 'error' and not intent else 'identified' if intent else 'review' if status == 'review' else 'processing'
         view['execution_status'] = {'identified': 'not_submitted', 'ignored': 'not_submitted', 'processing': 'not_submitted'}.get(status, status)
         view['reason'] = explain_trading_error(result.get('reason') or result.get('error') or view['reason'])
     if managed:
@@ -103,6 +125,14 @@ def trade_record_view(row: dict, decision: dict | None, managed: dict | None) ->
         view['requested_size'] = managed.get('requested_size')
         view['filled_size'] = managed.get('entry_filled_size', managed.get('filled_size'))
         view['reason'] = explain_trading_error(managed.get('error') or view['reason'])
+        view['lifecycle'] = managed.get('lifecycle')
+        view['breakeven_done'] = bool(managed.get('breakeven_done'))
+        view['first_reduce_done'] = bool(managed.get('first_reduce_done'))
+        view['second_reduce_done'] = bool(managed.get('second_reduce_done'))
+        if managed.get('status') == 'missed':
+            view.update(execution_status='missed', fill_status='unfilled', filled_size=0,
+                        reason=managed.get('missed_reason') or '行情已到达目标，未成交入场单已撤销')
+            return view
         requested, filled = view['requested_size'] or 0, view['filled_size'] or 0
         if view['entry_order_id']:
             view['fill_status'] = 'filled' if requested > 0 and filled >= requested else 'partial' if filled > 0 else 'unfilled'
@@ -121,7 +151,4 @@ def trade_record_view(row: dict, decision: dict | None, managed: dict | None) ->
                 view['reason'] = '入场限价单被旧版 5 分钟超时规则自动撤销，未成交'
     elif result.get('status') == 'unknown':
         view['fill_status'] = 'unknown'
-    if not view['entry_order_id'] and 'CONTRACT_NOT_FOUND' in view['reason']:
-        environment = '模拟盘' if view['env'] == 'demo' or view['env'].endswith(':demo') else '真实盘'
-        view['reason'] = f"Gate {environment}不支持合约 {view.get('contract') or ''}，未提交订单（CONTRACT_NOT_FOUND）"
     return view

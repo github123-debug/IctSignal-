@@ -322,11 +322,11 @@ function tradeRecordTargets(record) {
 function tradeRecordBadge(value, kind) {
   const labels = {
     recognition: {
-      pending_model: "待 Agent 确认", processing: "识别中", identified: "已识别", review: "待核对", error: "识别失败",
+      pending_model: "待 Agent 确认", processing: "识别中", identified: "已识别", review: "待人工确认", error: "识别失败",
     },
     execution: {
       not_submitted: "未提交", disabled: "已关闭", pending: "待成交", open: "持仓中",
-      closed: "已平仓", cancelled: "入场单已取消", review: "待核对", unknown: "结果未知", error: "执行失败",
+      closed: "已平仓", cancelled: "入场单已取消", missed: "踏空已撤单", review: "待人工核对", unknown: "结果未知", error: "执行失败",
     },
     fill: {
       not_submitted: "未提交", unfilled: "未成交", partial: "部分成交", filled: "已成交", unknown: "未知",
@@ -508,7 +508,7 @@ function renderTradeRecords() {
     const filled = record.filled_size == null ? "--" : escapeHTML(record.filled_size);
     const orderId = record.entry_order_id == null ? "--" : escapeHTML(record.entry_order_id);
     const canDelete = record.can_delete === true;
-    const deleteLabel = record.execution_status === "error" ? "删除执行失败记录" : "删除未提交记录";
+    const deleteLabel = record.execution_status === "error" ? "删除执行失败记录" : record.execution_status === "review" ? "删除未提交复核记录" : "删除未提交记录";
     const action = canDelete ? `<button class="icon-button btn btn-icon btn-outline-danger trade-record-delete" data-record-id="${escapeHTML(record.id)}" data-deletable="true" type="button" title="${deleteLabel}" aria-label="${deleteLabel}"><i data-lucide="trash-2"></i></button>` : "--";
     const checked = appState.tradeRecordsSelected.has(Number(record.id));
     const selection = `<input class="trade-record-checkbox" type="checkbox" data-record-select="${escapeHTML(record.id)}" data-deletable="${canDelete}" aria-label="选择消息 ${escapeHTML(messageId)}" ${checked ? "checked" : ""} ${canDelete ? "" : 'disabled title="已提交或有关联受管订单，不能删除"'}>`;
@@ -706,12 +706,17 @@ function renderTradePositions() {
   $("#tradePositionsBody").innerHTML = rows.map((position) => {
     const direction = tradeSide(position.size);
     const pnlClass = Number(position.unrealised_pnl) >= 0 ? "positive" : "negative";
+    const cross = position.pos_margin_mode != null
+      ? position.pos_margin_mode === "cross"
+      : position.leverage != null && Number(position.leverage) === 0;
+    const leverage = cross ? position.cross_leverage_limit : position.leverage;
+    const margin = cross ? "全仓" : "逐仓";
     return `<tr>
       <td>${escapeHTML(position.contract)}</td>
       <td><span class="direction-badge direction-${direction}">${direction === "long" ? "LONG" : "SHORT"}</span></td>
       <td>${escapeHTML(position.size)}</td><td>${fmtMoney(position.entry_price)}</td>
       <td>${fmtMoney(position.mark_price)}</td><td>${fmtMoney(position.liq_price)}</td>
-      <td>${escapeHTML(position.leverage)}</td><td class="${pnlClass}">${fmtMoney(position.unrealised_pnl)}</td>
+      <td>${margin} · ${leverage == null ? "--" : `${escapeHTML(leverage)}x`}</td><td class="${pnlClass}">${fmtMoney(position.unrealised_pnl)}</td>
       <td class="trade-actions">
         <button class="text-button btn btn-sm btn-outline-secondary" type="button" data-trade-add data-contract="${escapeHTML(position.contract)}" data-dir="${direction}">加仓</button>
         <button class="text-button btn btn-sm btn-outline-secondary" type="button" data-trade-tp data-contract="${escapeHTML(position.contract)}" data-size="${escapeHTML(position.size)}">止盈止损</button>
@@ -750,16 +755,21 @@ function renderTradeAuto() {
   if (!auto) { card.innerHTML = ""; return; }
   const trader = auto.trader || {};
   const open = auto.open_trades || [];
+  const statusLabels = {
+    pending: "待成交", open: "持仓中", closed: "已平仓", cancelled: "已取消", missed: "踏空已撤单",
+    review: "待人工核对", unknown: "结果未知", error: "执行失败",
+    ignored: "已忽略", processing: "识别中", identified: "已识别", success: "已执行",
+  };
   const chips = open.map((position) =>
-    `<span class="trade-auto-chip">${escapeHTML(position.contract)} ${escapeHTML(position.direction)} · ${escapeHTML(position.filled_size ?? position.size ?? 0)} 张 · ${escapeHTML(position.status)}${position.error ? ` · ${escapeHTML(position.error)}` : ""}</span>`).join("");
+    `<span class="trade-auto-chip">${escapeHTML(position.contract)} ${escapeHTML(position.direction)} · 最近确认 ${escapeHTML(position.filled_size ?? position.size ?? 0)} 张 · ${escapeHTML(statusLabels[position.status] || position.status)}${position.error || position.sync_error ? ` · ${escapeHTML(position.error || position.sync_error)}` : ""}</span>`).join("");
   const decisions = (auto.decisions || []).slice(0, 5).map((decision) => {
     let intent = {}, result = {};
     try { intent = JSON.parse(decision.intent || "{}") || {}; result = JSON.parse(decision.result || "{}") || {}; } catch (_) { /* show status even when a legacy row has no JSON */ }
-    return `<span>#${escapeHTML(decision.message_id)} · ${escapeHTML(intent.action || "识别")} ${escapeHTML(intent.contract || "")} · ${escapeHTML(decision.status)}${result.reason || result.error ? ` · ${escapeHTML(result.reason || result.error)}` : ""}</span>`;
+    return `<span>#${escapeHTML(decision.message_id)} · ${escapeHTML(intent.action || "识别")} ${escapeHTML(intent.contract || "")} · ${escapeHTML(statusLabels[decision.status] || decision.status)}${result.reason || result.error ? ` · ${escapeHTML(result.reason || result.error)}` : ""}</span>`;
   }).join("");
   card.innerHTML = `<div class="trade-auto-head">
     <strong>频道 Agent：${auto.enabled ? "开启" : "关闭"}</strong>
-    <span>环境 ${auto.trading_env === "real" ? "真实" : "模拟"} · LLM ${auto.llm_configured ? "已配置" : "未配置"} · 已识别 ${trader.processed || 0}</span>
+    <span>Gate · 环境 ${auto.trading_env === "real" ? "真实" : "模拟"} · LLM ${auto.llm_configured ? "已配置" : "未配置"} · 已识别 ${trader.processed || 0}</span>
     ${trader.last_error ? `<span class="negative">最近错误：${escapeHTML(trader.last_error)}</span>` : ""}
     ${decisions}
   </div>

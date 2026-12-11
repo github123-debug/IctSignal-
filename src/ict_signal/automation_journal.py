@@ -66,6 +66,19 @@ class AutomationJournal:
         result['payload'] = json.loads(result['payload'])
         return result
 
+    def claim_revision(self, env: str, message: dict) -> int | None:
+        if not self.enqueue(env, message):
+            return None
+        revision = self.revision(message) if message.get('edited_ts') else 'original'
+        row = self.db.execute(
+            'SELECT id FROM channel_inbox WHERE env=? AND chat_id=? AND message_id=? AND revision=? AND kind=?',
+            (env, message['chat_id'], message['message_id'], revision,
+             'edit' if message.get('edited_ts') else 'new'),
+        ).fetchone()
+        self.db.execute("UPDATE channel_inbox SET status='processing' WHERE id=?", (row['id'],))
+        self.db.commit()
+        return row['id']
+
     def finish(self, item_id: int, result: dict, intent: dict | None = None) -> None:
         self.db.execute(
             'UPDATE channel_inbox SET status=?,intent=?,result=?,completed_ms=? WHERE id=?',

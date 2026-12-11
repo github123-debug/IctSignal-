@@ -7,6 +7,7 @@ import json
 import math
 import time
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
@@ -17,10 +18,11 @@ from .storage import SignalStore
 
 
 class TradingError(RuntimeError):
-    def __init__(self, message: str, *, unknown: bool = False, label: str = "") -> None:
+    def __init__(self, message: str, *, unknown: bool = False, label: str = "", retryable: bool = False) -> None:
         super().__init__(message)
         self.unknown = unknown
         self.label = label
+        self.retryable = retryable
 
 
 def explain_trading_error(value: Any) -> str:
@@ -38,7 +40,9 @@ def explain_trading_error(value: Any) -> str:
             "（LIQUIDATE_IMMEDIATELY）；请降低杠杆或调整入场价后重新发送"
         )
     if label == "CONTRACT_NOT_FOUND" or "CONTRACT_NOT_FOUND" in text:
-        return "Gate 当前交易环境不支持该合约，未提交订单（CONTRACT_NOT_FOUND）"
+        if text and text != "CONTRACT_NOT_FOUND" and not text.startswith("{"):
+            return text if "CONTRACT_NOT_FOUND" in text else f"{text}（CONTRACT_NOT_FOUND）"
+        return "当前交易环境无法查询该合约（CONTRACT_NOT_FOUND）"
     if text == "加仓必须明确正整数数量":
         return "加仓需明确正整数张数或当前仓位比例，例如：加仓5%"
     return text
@@ -93,6 +97,9 @@ class TradeIntent:
     reason: str = ""
     entry_min: float | None = None
     entry_max: float | None = None
+    tp_level_reached: int | None = None
+    close_ratio: float | None = None
+    move_sl_to: str = "NONE"
 
 
 class GateFuturesClient:
@@ -180,6 +187,7 @@ class GateFuturesClient:
                         f"Gate rejected {method} {path} (HTTP {response.status_code}) {detail}".rstrip(),
                         unknown=method != "GET" and response.status_code >= 500,
                         label=label,
+                        retryable=method == "GET" and response.status_code in {429, 500, 502, 503, 504},
                     )
                 return payload
             except TradingError:
@@ -190,7 +198,7 @@ class GateFuturesClient:
                     await asyncio.sleep(min(2**attempt, 8))
                     continue
                 raise TradingError(
-                    f"Gate request failed: {exc.__class__.__name__}", unknown=method != "GET"
+                    f"Gate request failed: {exc.__class__.__name__}", unknown=method != "GET", retryable=method == "GET"
                 ) from exc
         raise TradingError(f"Gate request failed: {last_error}")
 
@@ -276,9 +284,32 @@ class GateFuturesClient:
         return await self._request("PUT", f"/futures/usdt/orders/{order_id}", json_body=body)
 
     async def set_leverage(self, contract: str, leverage: int) -> Any:
-        return await self._request(
-            "POST", f"/futures/usdt/positions/{contract}/leverage", params={"leverage": str(leverage)}
+        """Configure cross margin and confirm it before allowing an entry."""
+        if type(leverage) is not int or not 1 <= leverage <= 100:
+            raise TradingError("全仓杠杆必须为 1 至 100 的整数")
+        await self._request(
+            "POST", f"/futures/usdt/positions/{contract}/leverage",
+            params={"leverage": "0", "cross_leverage_limit": str(leverage)},
         )
+        position = await self.get_position(contract)
+        if not isinstance(position, dict):
+            raise TradingError("无法确认全仓保证金模式，未提交开仓订单", label="MARGIN_MODE_UNCONFIRMED")
+        mode = position.get("pos_margin_mode")
+        if mode is not None:
+            cross = mode == "cross"
+        else:
+            raw_leverage = position.get("leverage")
+            try:
+                cross = type(raw_leverage) in (str, int, float) and Decimal(str(raw_leverage)) == 0
+            except InvalidOperation:
+                cross = False
+        try:
+            limit = float(position.get("cross_leverage_limit"))
+        except (TypeError, ValueError, OverflowError):
+            limit = None
+        if not cross or limit != leverage:
+            raise TradingError("交易所未确认全仓模式或指定杠杆，未提交开仓订单", label="MARGIN_MODE_UNCONFIRMED")
+        return position
 
     async def close_position(self, contract: str, size: float | None = None, price: float | None = None) -> Any:
         return await self.place_order(
@@ -398,6 +429,7 @@ class TradeExecutor:
             await self.client.set_leverage(contract, self.settings.auto_trade_leverage)
         except TradingError as exc:
             self._log("set_leverage", contract, {"leverage": self.settings.auto_trade_leverage}, status="error", message=str(exc))
+            raise
         order = await self.client.place_order(
             contract, signed, price=intent.price if intent.price is not None else "0", tif="ioc", text="t-ict-auto"
         )

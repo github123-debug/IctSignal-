@@ -10,7 +10,7 @@ from uuid import uuid4
 BUSINESS_TABLES = (
     'tg_messages', 'tg_state', 'trade_log',
     'auto_trades', 'managed_trades', 'agent_decisions', 'channel_trade_records', 'trade_operations',
-    'channel_inbox', 'automation_alerts',
+    'deleted_channel_trade_records', 'channel_inbox', 'automation_alerts',
 )
 
 
@@ -22,7 +22,7 @@ def reset_blockers(connection: sqlite3.Connection) -> list[str]:
     blockers = []
     for table, label in (('managed_trades', '受管订单'), ('auto_trades', '旧版自动订单')):
         count = connection.execute(
-            f"SELECT COUNT(*) FROM {table} WHERE status NOT IN ('closed','error','cancelled')"
+            f"SELECT COUNT(*) FROM {table} WHERE status NOT IN ('closed','error','cancelled','missed')"
         ).fetchone()[0]
         if count:
             blockers.append(f'存在 {count} 条未结束或待核对的{label}')
@@ -46,7 +46,8 @@ def backup_database(connection: sqlite3.Connection, database_path: Path) -> Path
 
 def _remember_cleared_messages(connection: sqlite3.Connection, chat_id: int | None) -> None:
     # Preserve boundaries OUTSIDE resettable tables. Includes decision-only messages.
-    for table in ('tg_messages', 'agent_decisions', 'channel_trade_records', 'managed_trades'):
+    for table in ('tg_messages', 'agent_decisions', 'channel_trade_records', 'managed_trades',
+                  'channel_inbox', 'deleted_channel_trade_records'):
         query = f'SELECT chat_id,MAX(message_id) FROM {table}'
         params = ()
         if chat_id is not None:

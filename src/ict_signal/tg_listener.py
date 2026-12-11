@@ -512,6 +512,11 @@ class TelegramGroupListener:
             data = normalize_message(event.message, event.chat_id, sender)
             if data is None:
                 return
-            self.store.update_tg_message(data)
+            stored = self.store.update_tg_message(data)
+            if (stored and data.get("reply_to_message_id") and self._message_handler is not None
+                    and self._state == STATE_CONNECTED):
+                task = asyncio.create_task(self._run_handler(data), name="tg-edited-reply-agent")
+                self._handler_tasks.add(task)
+                task.add_done_callback(self._handler_tasks.discard)
         except Exception:  # noqa: BLE001
             LOGGER.exception("Failed to update edited Telegram message")
