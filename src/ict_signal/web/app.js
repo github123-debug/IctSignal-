@@ -25,6 +25,8 @@ const appState = {
   maintenanceBusy: false,
   maintenanceAction: null,
   maintenanceDialogBusy: false,
+  managedReview: null,
+  managedReviewBusy: false,
   dataGeneration: 0,
   refreshing: false,
 };
@@ -509,7 +511,9 @@ function renderTradeRecords() {
     const orderId = record.entry_order_id == null ? "--" : escapeHTML(record.entry_order_id);
     const canDelete = record.can_delete === true;
     const deleteLabel = record.execution_status === "error" ? "删除执行失败记录" : record.execution_status === "review" ? "删除未提交复核记录" : "删除未提交记录";
-    const action = canDelete ? `<button class="icon-button btn btn-icon btn-outline-danger trade-record-delete" data-record-id="${escapeHTML(record.id)}" data-deletable="true" type="button" title="${deleteLabel}" aria-label="${deleteLabel}"><i data-lucide="trash-2"></i></button>` : "--";
+    const action = record.can_review
+      ? `<button class="icon-button btn btn-icon btn-outline-secondary" data-review-fingerprint="${escapeHTML(record.managed_fingerprint)}" data-review-env="${escapeHTML(record.env)}" type="button" title="核对结案" aria-label="核对结案"><i data-lucide="clipboard-check"></i></button>`
+      : canDelete ? `<button class="icon-button btn btn-icon btn-outline-danger trade-record-delete" data-record-id="${escapeHTML(record.id)}" data-deletable="true" type="button" title="${deleteLabel}" aria-label="${deleteLabel}"><i data-lucide="trash-2"></i></button>` : "--";
     const checked = appState.tradeRecordsSelected.has(Number(record.id));
     const selection = `<input class="trade-record-checkbox" type="checkbox" data-record-select="${escapeHTML(record.id)}" data-deletable="${canDelete}" aria-label="选择消息 ${escapeHTML(messageId)}" ${checked ? "checked" : ""} ${canDelete ? "" : 'disabled title="已提交或有关联受管订单，不能删除"'}>`;
     const reasonText = String(record.reason || "");
@@ -541,6 +545,7 @@ function renderMaintenanceStatus() {
   const clearButton = $("#clearTgHistory");
   const resetButton = $("#resetDatabase");
   if (!status) {
+    $("#managedReviewsBody").innerHTML = "";
     panel.className = "maintenance-status is-blocked";
     panel.textContent = "无法读取服务器安全状态；清理操作已禁用。刷新页面或检查监控台连接。";
     clearButton.disabled = true;
@@ -556,10 +561,89 @@ function renderMaintenanceStatus() {
     `原始消息 ${Number(status.history_count) || 0} 条`,
   ];
   const blocked = blockers.length > 0;
-  panel.className = `maintenance-status ${blocked ? "is-blocked" : "is-ready"}`;
-  panel.innerHTML = `<strong>${blocked ? "完整重置暂不可用" : "安全状态已读取"}</strong><span>${escapeHTML(runtime.join(" · "))}</span>${blocked ? `<ul>${blockers.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>` : ""}`;
+  const warnings = Array.isArray(status.reset_warnings) ? status.reset_warnings : [];
+  const notices = blocked ? blockers : warnings;
+  panel.className = `maintenance-status ${blocked ? "is-blocked" : warnings.length ? "is-warning" : "is-ready"}`;
+  panel.innerHTML = `<strong>${blocked ? "数据库尚不可用" : warnings.length ? "以下记录也将清空，确认后可直接重置" : "可确认重置数据库"}</strong><span>${escapeHTML(runtime.join(" · "))}</span>${notices.length ? `<ul>${notices.map((item) => `<li>${escapeHTML(item)}</li>`).join("")}</ul>` : ""}`;
   clearButton.disabled = appState.maintenanceBusy || !status.can_clear || status.chat_id == null;
-  resetButton.disabled = appState.maintenanceBusy || !status.can_reset || blocked;
+  resetButton.disabled = appState.maintenanceBusy || !status.can_reset;
+  const reviews = status.managed_reviews || [];
+  $("#managedReviews").classList.toggle("is-hidden", !reviews.length);
+  $("#managedReviewsBody").innerHTML = reviews.map((row) => {
+    const currentEnv = row.env === status.review_env;
+    return `<tr><td>${escapeHTML(row.env === "real" ? "真实盘" : row.env === "demo" ? "模拟盘" : row.env)}<span class="trade-record-sub">${escapeHTML(row.chat_id)} / #${escapeHTML(row.message_id)}</span></td><td><strong>${escapeHTML(row.contract)}</strong><span class="trade-record-sub">${escapeHTML(row.direction)}</span></td><td>${tradeRecordBadge(row.status, "execution")}<span class="review-reason">${escapeHTML(row.reason)}</span></td><td><button class="icon-button btn btn-icon btn-outline-secondary" data-review-fingerprint="${escapeHTML(row.fingerprint)}" data-review-env="${escapeHTML(row.env)}" type="button" title="${currentEnv ? "核对结案" : "切换至该交易环境后核对"}" aria-label="核对结案" ${currentEnv ? "" : "disabled"}><i data-lucide="clipboard-check"></i></button></td></tr>`;
+  }).join("");
+  initIcons($("#managedReviewsBody"));
+}
+
+async function openManagedReview(fingerprint, env) {
+  if (appState.managedReviewBusy || appState.maintenanceBusy) return;
+  appState.managedReview = { fingerprint, env, snapshot: null };
+  $("#managedReviewTitle").textContent = "受管订单核对结案";
+  $("#managedReviewTarget").textContent = `${env === "real" ? "真实盘" : "模拟盘"} · ${fingerprint}`;
+  $("#managedReviewNote").value = "";
+  $("#managedReviewPhrase").value = "";
+  $("#managedReviewDialog").showModal();
+  await checkManagedReview();
+}
+
+function updateManagedReviewConfirmation() {
+  const busy = appState.managedReviewBusy;
+  $("#managedReviewExecute").disabled = busy || !appState.managedReview?.snapshot?.can_resolve
+    || !$("#managedReviewNote").value.trim() || $("#managedReviewPhrase").value !== "确认无持仓及挂单";
+  $("#managedReviewCheck").disabled = busy;
+  $$("[data-dialog-close]", $("#managedReviewDialog")).forEach((button) => { button.disabled = busy; });
+}
+
+async function checkManagedReview() {
+  const review = appState.managedReview;
+  if (!review || appState.managedReviewBusy) return;
+  appState.managedReviewBusy = true;
+  review.snapshot = null;
+  const result = $("#managedReviewResult");
+  result.className = "maintenance-status";
+  result.textContent = "正在核对交易所持仓、普通挂单及止盈止损委托…";
+  updateManagedReviewConfirmation();
+  try {
+    const snapshot = await api("/api/maintenance/managed-trades/check", {
+      method: "POST", body: JSON.stringify({ fingerprint: review.fingerprint, env: review.env }),
+    });
+    if (appState.managedReview !== review) return;
+    review.snapshot = snapshot;
+    $("#managedReviewTitle").textContent = `${snapshot.contract} 核对结案`;
+    result.className = `maintenance-status ${snapshot.can_resolve ? "is-ready" : "is-blocked"}`;
+    result.innerHTML = `<strong>${snapshot.can_resolve ? "交易所已无持仓及挂单" : "暂不能结案"}</strong><span>持仓 ${escapeHTML(snapshot.position_size)} 张 · 普通挂单 ${snapshot.open_order_count} 条 · 条件委托 ${snapshot.price_order_count} 条</span>${snapshot.uncertain_operation_count ? `<span>关联未知操作 ${snapshot.uncertain_operation_count} 条，将随本次核对结案并保留原始记录。</span>` : ""}${snapshot.blockers.length ? `<ul>${snapshot.blockers.map((text) => `<li>${escapeHTML(text)}</li>`).join("")}</ul>` : ""}`;
+  } catch (error) {
+    result.className = "maintenance-status is-blocked";
+    result.textContent = error.message;
+  } finally {
+    appState.managedReviewBusy = false;
+    updateManagedReviewConfirmation();
+  }
+}
+
+async function resolveManagedReview() {
+  const review = appState.managedReview;
+  if (!review?.snapshot?.can_resolve || appState.managedReviewBusy || $("#managedReviewExecute").disabled) return;
+  appState.managedReviewBusy = true;
+  updateManagedReviewConfirmation();
+  try {
+    const response = await api("/api/maintenance/managed-trades/resolve", {
+      method: "POST", body: JSON.stringify({ fingerprint: review.fingerprint, env: review.env,
+        note: $("#managedReviewNote").value.trim(), confirmation: $("#managedReviewPhrase").value }),
+    });
+    $("#managedReviewDialog").close();
+    toast(response.message);
+    await loadMaintenanceStatus();
+    await loadTrade();
+  } catch (error) {
+    review.snapshot = null;
+    $("#managedReviewResult").className = "maintenance-status is-blocked";
+    $("#managedReviewResult").textContent = error.message;
+  } finally {
+    appState.managedReviewBusy = false;
+    updateManagedReviewConfirmation();
+  }
 }
 
 async function loadMaintenanceStatus() {
@@ -585,7 +669,7 @@ async function openMaintenanceDialog(action) {
     return;
   }
   const blockers = Array.isArray(status.reset_blockers) ? status.reset_blockers : [];
-  if (action === "reset" && (!status.can_reset || blockers.length)) {
+  if (action === "reset" && !status.can_reset) {
     toast(blockers.join("；") || "服务器当前不允许重置数据库", true);
     return;
   }
@@ -594,11 +678,12 @@ async function openMaintenanceDialog(action) {
   $("#maintenanceDialogTitle").textContent = clear ? "清空本频道历史消息" : "重置本地数据库";
   $("#maintenanceDialogScope").textContent = clear
     ? `将清除频道 ${status.chat_id} 的原始 Telegram 消息，共 ${Number(status.history_count) || 0} 条。保留 Agent 交易记录、订单审计与防重记录。`
-    : "将清除本地业务数据库，包括频道原始消息、Agent 识别记录、交易记录及频道状态。仅允许在交易和自动跟单关闭且无未解决订单时执行。";
+    : "确定重置数据库吗？所有本地频道消息、Agent 识别记录、交易记录、受管订单（包括待核对记录）及频道状态都将清空。监听和自动跟单任务将停止，交易所上的委托和持仓不会撤销或关闭。";
+  $("#maintenancePhrase").closest("label").classList.toggle("is-hidden", !clear);
   $("#maintenancePhraseLabel").textContent = `输入「${clear ? "清空历史消息" : "重置数据库"}」以继续`;
   $("#maintenancePhrase").value = "";
-  $("#maintenanceExecute").disabled = true;
-  $("#maintenanceExecute").querySelector("span").textContent = clear ? "清空本频道历史" : "重置数据库";
+  $("#maintenanceExecute").querySelector("span").textContent = clear ? "清空本频道历史" : "确认重置";
+  updateMaintenanceConfirmation();
   $("#maintenanceDialog").showModal();
 }
 
@@ -606,18 +691,18 @@ function updateMaintenanceConfirmation() {
   const action = appState.maintenanceAction;
   const required = action === "clear" ? "清空历史消息" : action === "reset" ? "重置数据库" : "";
   const status = appState.maintenanceStatus;
-  const blockers = Array.isArray(status?.reset_blockers) ? status.reset_blockers : [];
   const allowed = action === "clear"
     ? Boolean(status?.can_clear && status.chat_id != null)
-    : Boolean(status?.can_reset && blockers.length === 0);
-  $("#maintenanceExecute").disabled = appState.maintenanceBusy || !allowed || $("#maintenancePhrase").value !== required;
+    : action === "reset" && Boolean(status?.can_reset);
+  const confirmed = action === "reset" || $("#maintenancePhrase").value === required;
+  $("#maintenanceExecute").disabled = appState.maintenanceBusy || !allowed || !confirmed;
 }
 
 async function executeMaintenance() {
   if (appState.maintenanceBusy || !appState.maintenanceAction) return;
   const action = appState.maintenanceAction;
   const phrase = action === "clear" ? "清空历史消息" : "重置数据库";
-  if ($("#maintenancePhrase").value !== phrase) return;
+  if (action === "clear" && $("#maintenancePhrase").value !== phrase) return;
   const button = $("#maintenanceExecute");
   appState.maintenanceBusy = true;
   appState.dataGeneration += 1;
@@ -629,7 +714,7 @@ async function executeMaintenance() {
     appState.maintenanceStatus = fresh;
     const blockers = Array.isArray(fresh.reset_blockers) ? fresh.reset_blockers : [];
     if ((action === "clear" && (!fresh.can_clear || fresh.chat_id == null))
-        || (action === "reset" && (!fresh.can_reset || blockers.length))) {
+        || (action === "reset" && !fresh.can_reset)) {
       throw new Error(blockers.length ? blockers.join("；") : "服务器安全条件已变化，操作未执行");
     }
     const response = await api(action === "clear" ? "/api/maintenance/clear-history" : "/api/maintenance/reset", {
@@ -1049,6 +1134,8 @@ function initEvents() {
   window.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMobileNavigation(); });
   $$('[data-trade-tab]').forEach((button) => button.addEventListener("click", () => switchTradeTab(button.dataset.tradeTab)));
   $("#tradeRecordsBody").addEventListener("click", (event) => {
+    const review = event.target.closest("[data-review-fingerprint]");
+    if (review) openManagedReview(review.dataset.reviewFingerprint, review.dataset.reviewEnv);
     const button = event.target.closest(".trade-record-delete");
     if (button) deleteTradeRecord(Number(button.dataset.recordId));
   });
@@ -1084,6 +1171,18 @@ function initEvents() {
   $("#resetDatabase").addEventListener("click", () => openMaintenanceDialog("reset"));
   $("#maintenancePhrase").addEventListener("input", updateMaintenanceConfirmation);
   $("#maintenanceExecute").addEventListener("click", executeMaintenance);
+  $("#managedReviewsBody").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-review-fingerprint]");
+    if (button && !button.disabled) openManagedReview(button.dataset.reviewFingerprint, button.dataset.reviewEnv);
+  });
+  $("#managedReviewNote").addEventListener("input", updateManagedReviewConfirmation);
+  $("#managedReviewPhrase").addEventListener("input", updateManagedReviewConfirmation);
+  $("#managedReviewCheck").addEventListener("click", checkManagedReview);
+  $("#managedReviewExecute").addEventListener("click", resolveManagedReview);
+  $("#managedReviewDialog").addEventListener("cancel", (event) => {
+    if (appState.managedReviewBusy) event.preventDefault();
+  });
+  $("#managedReviewDialog").addEventListener("close", () => { appState.managedReview = null; });
   $("#maintenanceDialog").addEventListener("close", () => {
     appState.maintenanceAction = null;
     $("#maintenancePhrase").value = "";
@@ -1111,7 +1210,7 @@ function initEvents() {
   });
   $$('[data-dialog-close]').forEach((button) => button.addEventListener("click", () => button.closest("dialog").close()));
   $$("dialog").forEach((dialog) => dialog.addEventListener("click", (event) => {
-    if (event.target === dialog) dialog.close();
+    if (event.target === dialog && !(dialog.id === "managedReviewDialog" && appState.managedReviewBusy)) dialog.close();
   }));
   window.addEventListener("hashchange", () => switchView(location.hash.slice(1) || "trade", false));
   window.addEventListener("resize", closeMobileNavigation);

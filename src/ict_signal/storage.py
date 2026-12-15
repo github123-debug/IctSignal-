@@ -463,8 +463,11 @@ class SignalStore:
                 'SELECT state FROM managed_trades WHERE env=? AND fingerprint=?',
                 (env, f"tg:{row['chat_id']}:{row['message_id']}"),
             ).fetchone()
-            view = trade_record_view(dict(row), dict(decision) if decision else None,
-                                     json.loads(state['state']) if state else None)
+            managed = json.loads(state['state']) if state else None
+            view = trade_record_view(dict(row), dict(decision) if decision else None, managed)
+            view['can_review'] = bool(managed and managed.get('status')
+                                      not in {'closed', 'error', 'cancelled', 'missed'})
+            view['managed_fingerprint'] = f"tg:{row['chat_id']}:{row['message_id']}" if state else None
             view['can_delete'] = (
                 (
                     view['execution_status'] in {'not_submitted', 'error'}

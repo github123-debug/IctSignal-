@@ -273,6 +273,7 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .maintenance-status { margin-top: 9px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 4px; background: #f7f8fa; color: var(--ink-soft); font-size: 12px; overflow-wrap: anywhere; }
 .maintenance-status.is-blocked { border-color: #f0d0d1; background: #fff6f6; color: #953338; }
 .maintenance-status.is-ready { border-color: #c5e4d2; background: #f0f8f3; color: var(--green); }
+.maintenance-status.is-warning { border-color: #ecd4a9; background: var(--amber-soft); color: #76500a; }
 .maintenance-action { display: flex; align-items: center; justify-content: space-between; gap: 13px; margin-top: 11px; }
 .maintenance-action > span { color: var(--ink-faint); font-size: 9px; }
 .maintenance-action .command-button { flex: 0 0 auto; }
@@ -282,6 +283,13 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .maintenance-dialog .maintenance-backup { padding: 9px 11px; border-left: 3px solid #dfa03f; border-radius: 0 4px 4px 0; background: var(--amber-soft); color: #76500a; }
 .maintenance-dialog .trade-field { display: grid; align-items: stretch; gap: 5px; }
 .maintenance-dialog .trade-field input { width: 100%; }
+.review-reason { display: block; max-width: 540px; margin-top: 4px; white-space: normal; overflow-wrap: anywhere; font-size: 12px; }
+#managedReviews { margin-top: 12px; }
+.maintenance-status > span { display: block; margin-top: 5px; }
+#managedReviewTarget { overflow-wrap: anywhere; }
+#managedReviewDialog .trade-field { grid-template-columns: minmax(0, 1fr); justify-content: stretch; }
+#managedReviewPhrase { border: 1px solid var(--line-strong); border-radius: 4px; padding: 6px 10px; }
+#managedReviewNote { width: 100%; resize: vertical; }
 
 @media (max-width: 1180px) {
   .trade-account { grid-template-columns: repeat(3,minmax(0,1fr)); }

@@ -160,8 +160,11 @@
               </div>
               <p class="maintenance-scope">数据库重置会清除本地业务记录并先创建备份。不会撤销或关闭 Gate 上已经提交的委托和持仓，也不会删除环境配置、API 密钥、Telegram 登录会话或日志文件。</p>
               <div class="maintenance-status" id="maintenanceStatus" aria-live="polite">正在读取安全状态…</div>
+              <div class="table-wrap is-hidden" id="managedReviews">
+                <table class="table table-vcenter"><thead><tr><th>环境 / 消息</th><th>合约 / 方向</th><th>未结束订单 / 原因</th><th>核对结案</th></tr></thead><tbody id="managedReviewsBody"></tbody></table>
+              </div>
               <div class="maintenance-action">
-                <span>完整重置仅在交易和自动跟单关闭，且没有未解决的托管委托时开放。</span>
+                <span>点击后再次确认即可重置；未结束及待核对记录也会清空。</span>
                   <button class="command-button btn btn-outline-danger" id="resetDatabase" type="button" disabled>
                   <i data-lucide="database"></i><span>重置数据库</span>
                 </button>
@@ -208,6 +211,23 @@
         <div class="trade-submit-row">
           <button class="command-button btn btn-outline-secondary" data-dialog-close type="button">取消</button>
           <button class="command-button btn btn-outline-danger" id="maintenanceExecute" type="button" disabled><i data-lucide="trash-2"></i><span>确认执行</span></button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog class="detail-dialog maintenance-dialog" id="managedReviewDialog" aria-labelledby="managedReviewTitle">
+      <div class="dialog-header">
+        <div><h2 id="managedReviewTitle">受管订单核对结案</h2></div>
+        <button class="icon-button btn btn-icon btn-ghost-secondary" data-dialog-close type="button" title="关闭" aria-label="关闭"><i data-lucide="x"></i></button>
+      </div>
+      <div class="dialog-body maintenance-dialog-body">
+        <p id="managedReviewTarget"></p>
+        <div id="managedReviewResult" class="maintenance-status" aria-live="polite"></div>
+        <label class="trade-field"><span>核对说明</span><textarea class="form-control" id="managedReviewNote" rows="3" maxlength="1000" placeholder="记录交易所核对结果、手动平仓或撤单情况"></textarea></label>
+        <label class="trade-field"><span>输入「确认无持仓及挂单」以结案</span><input id="managedReviewPhrase" type="text" autocomplete="off" spellcheck="false"></label>
+        <div class="trade-submit-row">
+          <button class="command-button btn btn-outline-secondary" id="managedReviewCheck" type="button"><i data-lucide="refresh-cw"></i><span>重新核对</span></button>
+          <button class="command-button btn btn-primary" id="managedReviewExecute" type="button" disabled><i data-lucide="clipboard-check"></i><span>确认结案</span></button>
         </div>
       </div>
     </dialog>

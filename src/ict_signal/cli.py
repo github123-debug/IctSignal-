@@ -47,19 +47,14 @@ def _configure_logging(level: str) -> None:
 
 def _reset_local_data(settings: Settings) -> None:
     """Run the same guarded SQLite reset used by the local dashboard."""
-    from .maintenance import MaintenanceError, reset_blockers, reset_database
+    from .maintenance import MaintenanceError, reset_database
     from .storage import SignalStore
 
-    if settings.trading_enabled or settings.auto_trade_enabled:
-        raise SystemExit("重置已阻止：请先关闭 TRADING_ENABLED 和 AUTO_TRADE_ENABLED。")
     try:
         store = SignalStore(settings.database_path)
     except (sqlite3.Error, OSError) as exc:
         raise SystemExit(f"无法打开本地数据库：{type(exc).__name__}") from None
     try:
-        blockers = reset_blockers(store.connection)
-        if blockers:
-            raise SystemExit("重置已阻止：" + "；".join(blockers))
         print(f"本地数据库：{store.path.resolve()}")
         print("此操作会清空本地频道消息、Agent 决策、交易信号/日志、受管订单和操作记录。")
         print("不会操作交易所，不会撤单或平仓，也不会删除 .env、密钥或 Telegram 登录会话。")

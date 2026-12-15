@@ -23,7 +23,10 @@ from .trading import GateFuturesClient, TradingError, contract_name, symbol_name
 from .managed_execution import ManagedTradeExecutor
 from .llm import LLMClient
 from .autotrade import MessageTrader
-from .maintenance import MaintenanceError, clear_history, reset_database, reset_blockers
+from .maintenance import (
+    MaintenanceError, REVIEW_CONFIRMATION, check_managed_review, clear_history,
+    pending_managed_reviews, pending_trade_warnings, reset_database, resolve_managed_review,
+)
 
 
 UTC = timezone.utc
@@ -333,21 +336,18 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=503, detail="监听器尚未初始化")
         async with data._maintenance_lock:
             method = getattr(data.listener, action)
-            return await method()
+            result = await method()
+            if action in {'start', 'restart'} and data.listener.running and data.trader:
+                await data.trader.start()
+            return result
 
     # ------------------------------------------------------------- maintenance
     def _maintenance_status() -> dict[str, Any]:
         chat_id = data.tg_status().get('chat_id')
         if chat_id is None and settings.tg_listen_chat.lstrip('-').isdigit():
             chat_id = int(settings.tg_listen_chat)
-        blockers = []
-        if settings.trading_enabled or settings.auto_trade_enabled:
-            blockers.append('请先关闭 TRADING_ENABLED 和 AUTO_TRADE_ENABLED 并重启监控台')
-        clear_allowed = not blockers and chat_id is not None and data.store is not None
-        if data.store:
-            blockers.extend(reset_blockers(data.store.connection))
-        else:
-            blockers.append('数据库尚未初始化')
+        clear_allowed = (not (settings.trading_enabled or settings.auto_trade_enabled)
+                         and chat_id is not None and data.store is not None)
         return {
             'trading_enabled': settings.trading_enabled,
             'auto_trade_enabled': settings.auto_trade_enabled,
@@ -355,33 +355,69 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
             'chat_id': chat_id,
             'history_count': data.store.tg_message_count(chat_id) if data.store and chat_id is not None else 0,
             'can_clear': clear_allowed,
-            'can_reset': not blockers,
-            'reset_blockers': blockers,
+            'can_reset': data.store is not None,
+            'reset_blockers': [] if data.store else ['数据库尚未初始化'],
+            'reset_warnings': pending_trade_warnings(data.store.connection) if data.store else [],
+            'managed_reviews': pending_managed_reviews(data.store) if data.store else [],
+            'can_review': not (settings.trading_enabled or settings.auto_trade_enabled)
+                          and data.store is not None and data.trade_client is not None,
+            'review_env': settings.trading_scope,
         }
 
     @app.get('/api/maintenance/status')
     async def maintenance_status() -> dict[str, Any]:
         return _maintenance_status()
 
-    async def _maintain(action: str, request: Request, payload: dict) -> dict[str, Any]:
+    def _require_local_maintenance(request: Request) -> None:
         host = request.client.host if request.client else ''
         origin = request.headers.get('origin')
         if host not in {'127.0.0.1', '::1', 'testclient'} or (origin and origin.rstrip('/') != str(request.base_url).rstrip('/')):
             raise HTTPException(status_code=403, detail='数据清理仅允许本机同源操作')
+
+    @app.post('/api/maintenance/managed-trades/{action}')
+    async def maintenance_managed_review(action: str, request: Request, payload: dict = Body(...)) -> dict[str, Any]:
+        _require_local_maintenance(request)
+        if action not in {'check', 'resolve'}:
+            raise HTTPException(status_code=404, detail='Unknown review action')
+        fingerprint = payload.get('fingerprint')
+        if not isinstance(fingerprint, str) or not fingerprint:
+            raise HTTPException(status_code=400, detail='请选择受管订单')
+        if payload.get('env') != settings.trading_scope:
+            raise HTTPException(status_code=409, detail='请切换至该订单所属的交易环境后重启监控台')
+        note = payload.get('note')
+        if action == 'resolve' and (payload.get('confirmation') != REVIEW_CONFIRMATION
+                                   or not isinstance(note, str) or not 1 <= len(note.strip()) <= 1000):
+            raise HTTPException(status_code=400, detail='请填写核对说明并输入完整确认文字：' + REVIEW_CONFIRMATION)
+        async with data._maintenance_lock:
+            if settings.trading_enabled or settings.auto_trade_enabled:
+                raise HTTPException(status_code=409, detail='请先关闭 TRADING_ENABLED 和 AUTO_TRADE_ENABLED 并重启监控台')
+            if data.store is None or data.trade_client is None:
+                raise HTTPException(status_code=503, detail='请配置当前环境的交易所只读 API 凭据后重新核对')
+            try:
+                if action == 'check':
+                    return await check_managed_review(data.store, data.trade_client, settings.trading_scope, fingerprint)
+                return await resolve_managed_review(data.store, data.trade_client, settings.trading_scope,
+                                                    fingerprint, note.strip())
+            except MaintenanceError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except TradingError as exc:
+                raise HTTPException(status_code=502, detail=explain_trading_error(exc)) from exc
+
+    async def _maintain(action: str, request: Request, payload: dict) -> dict[str, Any]:
+        _require_local_maintenance(request)
         phrase = '清空历史消息' if action == 'clear-history' else '重置数据库'
         if payload.get('confirmation') != phrase:
             raise HTTPException(status_code=400, detail=f'请输入完整确认文字：{phrase}')
         async with data._maintenance_lock:
             status = _maintenance_status()
-            if settings.trading_enabled or settings.auto_trade_enabled:
+            if action == 'clear-history' and (settings.trading_enabled or settings.auto_trade_enabled):
                 raise HTTPException(status_code=409, detail='请先关闭交易和自动跟单开关并重启监控台')
             if data.store is None:
                 raise HTTPException(status_code=503, detail='数据库尚未初始化')
-            if action == 'reset' and not status['can_reset']:
-                raise HTTPException(status_code=409, detail='；'.join(status['reset_blockers']))
             if action == 'clear-history' and not status['can_clear']:
                 raise HTTPException(status_code=409, detail='无法确认当前频道，未清空消息')
             was_running = bool(data.listener and data.listener.running)
+            monitor_running = bool(data.trader and data.trader._monitor_task is not None)
             succeeded = False
             result = {}
             try:
@@ -404,6 +440,8 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
                 LOGGER.warning('Data maintenance aborted: %s', type(exc).__name__)
                 raise HTTPException(status_code=409, detail='备份或安全检查失败，数据清理未完成；请检查日志和备份目录') from exc
             finally:
+                if not succeeded and monitor_running and data.trader:
+                    await data.trader.start()
                 if was_running and data.listener and (action == 'clear-history' or not succeeded):
                     try:
                         await data.listener.start()

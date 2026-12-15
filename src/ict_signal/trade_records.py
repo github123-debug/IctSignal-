@@ -129,6 +129,8 @@ def trade_record_view(row: dict, decision: dict | None, managed: dict | None) ->
         view['breakeven_done'] = bool(managed.get('breakeven_done'))
         view['first_reduce_done'] = bool(managed.get('first_reduce_done'))
         view['second_reduce_done'] = bool(managed.get('second_reduce_done'))
+        if managed.get('manual_review'):
+            view['reason'] = '人工核对结案：' + managed['manual_review']['note']
         if managed.get('status') == 'missed':
             view.update(execution_status='missed', fill_status='unfilled', filled_size=0,
                         reason=managed.get('missed_reason') or '行情已到达目标，未成交入场单已撤销')
