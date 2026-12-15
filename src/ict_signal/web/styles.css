@@ -291,8 +291,46 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 #managedReviewPhrase { border: 1px solid var(--line-strong); border-radius: 4px; padding: 6px 10px; }
 #managedReviewNote { width: 100%; resize: vertical; }
 
+.history-heading { align-items: center; }
+.history-actions, .history-chart-controls { display: flex; align-items: center; gap: 8px; }
+.history-sync-status { margin: 0 0 13px; }
+.history-filters { display: grid; grid-template-columns: repeat(7,minmax(95px,1fr)); align-items: end; gap: 9px; margin-bottom: 13px; }
+.history-filters label, .history-principal { min-width: 0; display: grid; gap: 4px; color: var(--ink-soft); font-size: 11px; }
+.history-filters input, .history-filters select { min-width: 0; width: 100%; }
+.history-filters > button { min-height: 32px; justify-content: center; }
+.history-metrics { display: grid; grid-template-columns: repeat(7,minmax(0,1fr)); gap: 9px; margin: 12px 0 18px; }
+.history-metric { min-width: 0; padding: 10px 12px; border-bottom: 2px solid var(--line); background: #f7f8fa; }
+.history-metric span { display: block; color: var(--ink-soft); font-size: 10px; }
+.history-metric strong { display: block; margin-top: 4px; font-size: 15px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.history-chart-section { padding: 13px 0 14px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.history-chart-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 15px; }
+.history-chart-heading h3 { margin: 2px 0 0; font-size: 15px; font-weight: 650; }
+.history-chart-controls { flex-wrap: wrap; justify-content: flex-end; }
+.history-chart-controls .segmented-control { width: auto; }
+.history-principal { width: 165px; }
+.history-chart { min-height: 180px; margin-top: 9px; overflow: hidden; }
+.history-chart svg { display: block; width: 100%; height: 180px; overflow: visible; }
+.history-chart-zero { stroke: #cbd2d8; stroke-width: 1; stroke-dasharray: 4 5; }
+.history-chart-line { fill: none; stroke: #15865b; stroke-width: 3; vector-effect: non-scaling-stroke; }
+.history-chart-dot { fill: #15865b; stroke: #fff; stroke-width: 2; vector-effect: non-scaling-stroke; }
+.history-chart-topline { display: flex; justify-content: space-between; color: var(--ink-faint); font-size: 10px; font-variant-numeric: tabular-nums; }
+.history-chart-topline strong { font-size: 12px; }
+.history-chart-empty { min-height: 180px; display: grid; place-items: center; color: var(--ink-faint); font-size: 12px; }
+.history-subtabs { margin-top: 14px; }
+.history-subtabs .trade-tab { min-height: 35px; }
+.history-status-button { padding: 0; border: 0; background: none; color: #53616c; font: inherit; text-align: left; cursor: pointer; }
+.history-status-button:hover { color: var(--green); text-decoration: underline; }
+.history-detail-body { padding: 18px; }
+.history-detail-grid { display: grid; grid-template-columns: minmax(115px,.6fr) minmax(0,1.4fr); gap: 8px 14px; margin: 0; font-size: 12px; }
+.history-detail-grid dt { color: var(--ink-soft); }
+.history-detail-grid dd { min-width: 0; margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.history-detail-grid code { white-space: pre-wrap; overflow-wrap: anywhere; color: #46535d; }
+.history-actions button:disabled { opacity: .55; }
+
 @media (max-width: 1180px) {
   .trade-account { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  .history-filters { grid-template-columns: repeat(4,minmax(0,1fr)); }
+  .history-metrics { grid-template-columns: repeat(3,minmax(0,1fr)); }
 }
 @media (max-width: 991.98px) {
   :root { --topbar-height: 62px; --sidebar-width: 276px; }
@@ -315,6 +353,8 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
   .config-grid { grid-template-columns: minmax(0,1fr); }
   .config-item, .config-item:nth-child(odd) { border-right: 0; }
   .trade-record-toolbar { align-items: flex-start; }
+  .history-chart-heading { align-items: stretch; flex-direction: column; }
+  .history-chart-controls { justify-content: flex-start; }
 }
 @media (max-width: 760px) {
   .main-content { padding: 16px 14px 30px; }
@@ -339,6 +379,14 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
   .maintenance-action { align-items: stretch; flex-direction: column; }
   .maintenance-action .command-button { width: 100%; }
   .trade-record-toolbar { align-items: stretch; }
+  .history-filters { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .history-filters > button { grid-column: 1 / -1; }
+  .history-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .history-chart-controls { display: grid; grid-template-columns: auto minmax(0,1fr) 34px; justify-content: stretch; }
+  .history-principal { width: auto; }
+  .history-chart-controls .segmented-control { grid-column: 1 / -1; justify-self: start; }
+  .history-actions { margin-left: auto; }
+  #tradeHistoryHead th { white-space: nowrap; }
   .range-entry-toolbar { width: 100%; }
   .range-entry-toolbar .toolbar-count { width: auto; margin-left: auto; }
   .trade-record-actions { width: 100%; }

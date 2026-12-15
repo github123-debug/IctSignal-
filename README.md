@@ -146,6 +146,16 @@ GATE_REAL_API_SECRET=
 - “未提交”“挂单未成交”“部分成交”“已成交”“结果未知”分开显示；没有交易所订单号或成交证据，不能展示为已成交。平仓后保留原开仓成交数量，而不是用当前持仓0张覆盖历史。
 - 零成交结束的入场委托显示“入场单已取消 / 未成交”，不会显示成已平仓；当前环境不支持的合约显示明确原因并保留记录。
 
+### 频道跟单历史盈亏
+
+「交易 → 历史盈亏」只归集 Agent 频道跟单所提交的 Gate 委托；网页手动交易和其他 Gate 客户端交易不会作为频道成交统计。每个交易所实际成交逐笔显示，按 Gate 用户 ID 与模拟/实盘环境隔离。首次点同步会从本地最早受管频道交易开始补历史；没有本地受管记录时查询最近180天。后续同步回看一天并按交易所成交/账变编号去重。此功能只读，不会重放旧指令或提交交易。
+
+- 列表可按北京时间日期、合约、多空、开仓/加仓/减仓和核对状态筛选；支持分页、单笔 Gate 返回数据和来源频道原文详情。可导出当前筛选全部成交及资金费流水为 UTF-8 CSV。
+- 汇总分别列交易所已实现交易盈亏、手续费、资金费、已实现净盈亏和本金百分比曲线；浮动盈亏单列，只有持仓方向/数量与唯一活动受管订单匹配时才展示。收益率本金需在页面手动设置，未设置时不显示收益率。
+- 归属依据为持久化的受管订单号和交易操作响应。无法关联的账户成交会标记待核对，不计入已核实净盈亏。资金费只有在合约与唯一活动频道持仓可确认时纳入；已关闭仓位的历史资金费可能因本地没有可靠平仓时间而待核对。
+- 开仓/加仓成交展示实际手续费；平仓/减仓需有对应的 Gate 账变盈亏。缺少费用、盈亏或点卡抵扣证据会标记待补齐，不把未知值写成零。历史列表与账户缓存保存在本地 SQLite；清空 Telegram 消息会保留交易来源快照，数据库重置会先备份并清除历史账本和同步游标。
+- `/api/trade/history/sync` 为后台只读同步；页面显示同步状态和最近错误。Gate Key 无期货账本只读权限、交易所历史窗口之外的数据、或不能唯一归属的资金流水都不会自动补造。
+
 ### 频道消息 Agent 自动跟单
 
 监听器只将上线之后的频道新消息交给 Agent。Agent 读取同频道历史、回复的原消息、当前环境下受管订单和实时持仓，输出结构化意图，再由本地执行器核对：开仓、加仓、减仓、平仓、移动止损或忽略/待核对。模型输出由本地代码校验后执行。
@@ -195,6 +205,71 @@ python -m pytest
 ```
 
 测试覆盖 Telegram 仅接收新消息、本地历史分页、跟单数量与保证金、回复关联撤单、未成交订单处理，以及监控台移除扫描功能后的接口和数据维护。
+
+## Linux 服务器 Docker 部署
+
+`Dockerfile` 和 `compose.yaml` 可在 Linux 服务器上运行监控台。容器使用 Linux 主机网络，但应用只绑定服务器的 `127.0.0.1:8000`：网页不会直接暴露给公网，本机维护接口和真实环境交易的来源校验也继续生效。使用自己的电脑建立 SSH 隧道后再访问网页。
+
+### 1. 准备服务器
+
+安装并启动 Docker Engine 和 Docker Compose 插件，将本项目源码复制到服务器（或在服务器克隆仓库），然后进入包含 `compose.yaml` 的项目目录。服务器需能访问 PyPI；构建镜像时会安装 `requirements.txt` 中的 Python 依赖。
+
+```bash
+sudo apt-get update
+sudo apt-get install -y docker.io docker-compose-v2
+sudo systemctl enable --now docker
+```
+
+不同 Linux 发行版的 Docker 安装包名称可能不同。安装完成后检查 `docker compose version` 和 `sudo docker info`。
+
+### 2. 配置环境和数据目录
+
+```bash
+cp .env.example .env
+chmod 600 .env
+mkdir -p data
+sudo chown -R 10001:10001 data
+```
+
+编辑服务器上的 `.env`，配置需要使用的 Telegram、Gate 和 LLM 项。没有配置的集成可保持关闭。真实交易和自动跟单默认禁用；首次启动建议沿用模拟环境和关闭状态。容器以 UID/GID `10001` 的非 root 用户运行，`data/` 用于持久保存 SQLite 数据库、备份和 Telegram 登录会话。**不要把 `.env` 或 `data/` 提交到版本库或共享出去。**
+
+容器使用 Linux 主机网络，因此若 Telegram 需要使用服务器上的代理，设置 `TG_PROXY` 为该代理的主机地址，例如 `TG_PROXY=http://127.0.0.1:7890`。容器不可达的代理地址不会自动替换。
+
+### 3. 构建并启动
+
+```bash
+sudo docker compose build
+sudo docker compose up -d
+sudo docker compose ps
+sudo docker compose logs -f app
+```
+
+首次使用 Telegram 账号监听时，先登录并选择监听群组：
+
+```bash
+sudo docker compose run --rm -it app python main.py tg-login
+sudo docker compose run --rm app python main.py tg-chats
+```
+
+在 `.env` 中设置 `TG_API_ID`、`TG_API_HASH`、`TG_LISTEN_CHAT` 和 `TG_LISTEN_ENABLED=true` 后重启容器：
+
+```bash
+sudo docker compose restart app
+```
+
+### 4. 通过 SSH 隧道访问
+
+在自己的电脑上运行以下命令，并保持 SSH 会话打开：
+
+```bash
+ssh -N -L 8000:127.0.0.1:8000 your-user@your-server.example.com
+```
+
+将示例中的 SSH 用户名和服务器主机名换成实际值。在本机浏览器打开 <http://127.0.0.1:8000>。SSH 登录账号须有权限访问服务器。应用端口不需配置公网端口映射或开放防火墙入站规则。
+
+### 日常维护
+
+拉取新版代码后，在项目目录运行 `sudo docker compose up -d --build`。查看运行状态和日志可使用 `sudo docker compose ps` 与 `sudo docker compose logs -f app`；停止服务可使用 `sudo docker compose down`。这不会删除宿主机的 `data/`。数据库清理功能会在 `data/backups/` 中创建备份。修改 `.env` 后运行 `sudo docker compose up -d` 使环境变量生效。
 
 ## 部署注意
 

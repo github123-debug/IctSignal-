@@ -11,6 +11,15 @@ const appState = {
   tradePriceOrders: [],
   tradeAuto: null,
   tradeLog: [],
+  tradeHistory: [],
+  tradeHistorySummary: null,
+  tradeHistoryStatus: null,
+  tradeHistoryPage: 1,
+  tradeHistoryPageSize: 20,
+  tradeHistoryTotal: 0,
+  tradeHistoryKind: "executions",
+  tradeHistoryMetric: "pnl",
+  tradeHistoryLoading: false,
   tradeRecords: [],
   tradeRecordsPage: 1,
   tradeRecordsPageSize: 20,
@@ -68,7 +77,7 @@ function initIcons(root = document) {
 
 async function api(path, options = {}) {
   const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
-  if (path.startsWith("/api/trade/") && !path.startsWith("/api/trade/records/") && options.method && options.method !== "GET" && appState.tradeStatus?.env === "real") {
+  if (path.startsWith("/api/trade/") && !path.startsWith("/api/trade/records/") && !path.startsWith("/api/trade/history/") && options.method && options.method !== "GET" && appState.tradeStatus?.env === "real") {
     if (!window.confirm("此操作将修改真实资金账户，确认执行？")) throw new Error("已取消真实交易操作");
     headers["X-Real-Trade-Confirm"] = "I CONFIRM REAL TRADING";
   }
@@ -354,6 +363,177 @@ function switchTradeTab(name) {
     panel.classList.toggle("is-active", active);
     panel.classList.toggle("is-hidden", !active);
   });
+  if (name === "history") loadTradeHistory();
+}
+
+function historyParams() {
+  const params = new URLSearchParams();
+  const fields = {
+    start_date: $("#tradeHistoryStart").value,
+    end_date: $("#tradeHistoryEnd").value,
+    contract: $("#tradeHistoryContract").value.trim().toUpperCase(),
+    direction: $("#tradeHistoryDirection").value,
+    action: $("#tradeHistoryAction").value,
+    status: $("#tradeHistoryFilterStatus").value,
+  };
+  Object.entries(fields).forEach(([key, value]) => { if (value) params.set(key, value); });
+  return params;
+}
+
+function renderHistoryChart(summary) {
+  const host = $("#tradeHistoryChart");
+  const points = summary?.curve || [];
+  if (appState.tradeHistoryMetric === "return" && !summary?.principal) {
+    host.innerHTML = '<div class="history-chart-empty">设置统计本金后显示百分比收益曲线</div>';
+    return;
+  }
+  if (!points.length) {
+    host.innerHTML = '<div class="history-chart-empty">当前筛选范围内没有已核实的盈亏流水</div>';
+    return;
+  }
+  const key = appState.tradeHistoryMetric === "return" ? "return_pct" : "pnl";
+  const values = points.map((point) => Number(point[key])).filter(Number.isFinite);
+  if (!values.length) { host.innerHTML = '<div class="history-chart-empty">暂无可绘制的数据</div>'; return; }
+  const min = Math.min(0, ...values), max = Math.max(0, ...values);
+  const span = max - min || 1;
+  const coords = points.map((point, index) => {
+    const value = Number(point[key]);
+    return `${(index / Math.max(points.length - 1, 1)) * 980 + 10},${205 - ((value - min) / span) * 180}`;
+  });
+  const zeroY = 205 - ((0 - min) / span) * 180;
+  const unit = key === "pnl" ? "USDT" : "%";
+  const last = values.at(-1);
+  const marker = coords.length === 1 ? `<circle class="history-chart-dot" cx="${coords[0].split(",")[0]}" cy="${coords[0].split(",")[1]}" r="4"></circle>` : "";
+  host.innerHTML = `<div class="history-chart-topline"><span>${fmtMoney(min)} ${unit}</span><strong class="${last >= 0 ? "positive" : "negative"}">${fmtMoney(last)} ${unit}</strong><span>${fmtMoney(max)} ${unit}</span></div><svg viewBox="0 0 1000 225" preserveAspectRatio="none" aria-hidden="true"><line class="history-chart-zero" x1="10" y1="${zeroY}" x2="990" y2="${zeroY}"></line><polyline class="history-chart-line" points="${coords.join(" ")}"></polyline>${marker}</svg>`;
+}
+
+function attributableUnrealizedPnl() {
+  const managed = (appState.tradeAuto?.open_trades || []).filter((trade) =>
+    trade.status === "open" && Number(trade.filled_size ?? trade.size) > 0,
+  );
+  const positions = (appState.tradePositions || []).filter((position) => Number(position.size) !== 0);
+  let total = 0;
+  let attributed = 0;
+  managed.forEach((trade) => {
+    const size = Number(trade.filled_size ?? trade.size);
+    const matches = positions.filter((position) =>
+      position.contract === trade.contract
+      && tradeSide(position.size) === trade.direction
+      && Math.abs(Number(position.size)) === size,
+    );
+    const sameContractManaged = managed.filter((item) => item.contract === trade.contract);
+    if (sameContractManaged.length === 1 && matches.length === 1) {
+      const pnl = Number(matches[0].unrealised_pnl);
+      if (Number.isFinite(pnl)) { total += pnl; attributed += 1; }
+    }
+  });
+  return attributed ? total : null;
+}
+
+function historyStatusText(status) {
+  const labels = { verified: "已核实", fee_pending: "费用待补齐", pnl_pending: "盈亏待补齐", review: "待核对", syncing: "同步中", partial: "部分同步", complete: "同步完成", error: "同步失败", never: "尚未同步", uninitialized: "尚未绑定账户" };
+  return labels[status] || status || "未知";
+}
+
+function renderTradeHistory(summary, pageData) {
+  const metrics = [
+    ["交易盈亏", summary?.trade_pnl, "USDT"], ["手续费净额", summary?.fees, "USDT"],
+    ["资金费净额", summary?.funding, "USDT"], ["已实现净盈亏", summary?.net_pnl, "USDT"],
+    ["未平仓浮动盈亏", attributableUnrealizedPnl(), "USDT"],
+    ["区间收益率", summary?.return_pct, "%"], ["待核对成交", summary?.incomplete_count, "笔"],
+  ];
+  $("#tradeHistoryMetrics").innerHTML = metrics.map(([label, value, unit]) => {
+    const numeric = Number(value);
+    const color = value != null && value !== "" && Number.isFinite(numeric) ? numeric >= 0 ? "positive" : "negative" : "";
+    const formatted = label === "待核对成交" ? (value ?? 0) : value == null ? "--" : `${fmtMoney(value)} ${unit}`;
+    return `<div class="history-metric"><span>${label}</span><strong class="${color}">${formatted}</strong></div>`;
+  }).join("");
+  renderHistoryChart(summary);
+  $("#tradeHistoryPrincipal").value = summary?.principal || "";
+  const sync = summary?.sync || appState.tradeHistoryStatus?.sync || {};
+  const lastSync = sync.synced_at ? ` · 最近同步 ${formatTime(sync.synced_at)}` : "";
+  const error = sync.error ? ` · ${escapeHTML(sync.error)}` : "";
+  $("#tradeHistoryStatus").textContent = `${historyStatusText(sync.status)} · 已核实 ${summary?.verified_count || 0} 笔 · 待补齐 ${summary?.incomplete_count || 0} 笔${lastSync}${error}`;
+  const rows = pageData?.items || [];
+  const head = $("#tradeHistoryHead");
+  if (appState.tradeHistoryKind === "funding") {
+    head.innerHTML = "<tr><th>结算时间</th><th>合约</th><th>资金费</th><th>币种</th><th>来源消息</th><th>核对状态</th></tr>";
+    $("#tradeHistoryBody").innerHTML = rows.map((row) => `<tr><td>${formatTime(new Date(Number(row.event_ts) * 1000).toISOString(), true)}</td><td>${escapeHTML(row.contract || "--")}</td><td class="${Number(row.amount) >= 0 ? "positive" : "negative"}">${fmtMoney(row.amount)}</td><td>${escapeHTML(row.currency)}</td><td>${row.message_id ? `#${escapeHTML(row.message_id)}` : "--"}</td><td>${historyStatusText(row.status)}</td></tr>`).join("");
+  } else {
+    head.innerHTML = "<tr><th>成交时间</th><th>来源消息</th><th>合约</th><th>持仓方向</th><th>动作</th><th>张数</th><th>价格</th><th>交易盈亏</th><th>手续费</th><th>核对</th></tr>";
+    const actionLabels = { open: "开仓", add: "加仓", reduce: "减仓", close: "平仓", external: "外部/未归属" };
+    $("#tradeHistoryBody").innerHTML = rows.map((row) => `<tr data-history-trade="${escapeHTML(row.trade_id)}"><td>${formatTime(new Date(Number(row.event_ts) * 1000).toISOString(), true)}</td><td>${row.message_id ? `#${escapeHTML(row.message_id)}` : "--"}</td><td>${escapeHTML(row.contract)}</td><td>${row.direction === "long" ? "多" : row.direction === "short" ? "空" : "--"}</td><td>${actionLabels[row.action] || escapeHTML(row.action)}</td><td>${escapeHTML(row.signed_size)}</td><td>${fmtMoney(row.price)}</td><td class="${Number(row.realized_pnl) >= 0 ? "positive" : "negative"}">${fmtMoney(row.realized_pnl)}</td><td class="negative">${fmtMoney(row.fee)}</td><td><button class="history-status-button" type="button" data-history-detail="${escapeHTML(row.trade_id)}">${historyStatusText(row.status)}</button></td></tr>`).join("");
+  }
+  const empty = rows.length === 0;
+  $("#tradeHistoryEmpty").classList.toggle("is-hidden", !empty);
+  $("#tradeHistoryPageSummary").textContent = `${pageData?.total || 0} 条 · 第 ${pageData?.page || 1} / ${Math.max(1, Math.ceil((pageData?.total || 0) / appState.tradeHistoryPageSize))} 页`;
+  const pageCount = Math.max(1, Math.ceil((pageData?.total || 0) / appState.tradeHistoryPageSize));
+  $("#tradeHistoryPrev").disabled = appState.tradeHistoryPage <= 1;
+  $("#tradeHistoryNext").disabled = appState.tradeHistoryPage >= pageCount;
+  initIcons();
+}
+
+async function loadTradeHistory() {
+  if (appState.tradeHistoryLoading || appState.maintenanceBusy) return;
+  appState.tradeHistoryLoading = true;
+  const params = historyParams();
+  params.set("page", String(appState.tradeHistoryPage));
+  params.set("page_size", String(appState.tradeHistoryPageSize));
+  params.set("kind", appState.tradeHistoryKind);
+  try {
+    const summaryParams = historyParams();
+    const [page, summary, status] = await Promise.all([
+      api(`/api/trade/history?${params}`),
+      api(`/api/trade/history/summary?${summaryParams}`),
+      api("/api/trade/history/status"),
+    ]);
+    appState.tradeHistory = page.items || [];
+    appState.tradeHistoryTotal = page.total || 0;
+    appState.tradeHistorySummary = summary;
+    appState.tradeHistoryStatus = status;
+    renderTradeHistory(summary, page);
+  } catch (error) {
+    $("#tradeHistoryStatus").textContent = `读取历史失败 · ${error.message}`;
+  } finally {
+    appState.tradeHistoryLoading = false;
+  }
+}
+
+async function syncTradeHistory() {
+  const button = $("#tradeHistorySync");
+  button.disabled = true;
+  try {
+    await api("/api/trade/history/sync", { method: "POST", body: "{}" });
+    toast("历史同步已启动");
+    const poll = async () => {
+      await loadTradeHistory();
+      const state = appState.tradeHistoryStatus?.sync?.status;
+      if (state === "syncing") setTimeout(poll, 2000);
+    };
+    await poll();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function saveTradeHistoryPrincipal() {
+  const principal = $("#tradeHistoryPrincipal").value;
+  try {
+    await api("/api/trade/history/settings", { method: "PUT", body: JSON.stringify({ principal }) });
+    toast("统计本金已保存");
+    await loadTradeHistory();
+  } catch (error) { toast(error.message, true); }
+}
+
+async function showTradeHistoryDetail(tradeId) {
+  try {
+    const detail = await api(`/api/trade/history/detail/${encodeURIComponent(tradeId)}`);
+    const source = detail.exchange_data || {};
+    $("#tradeHistoryDetailBody").innerHTML = `<dl class="history-detail-grid"><dt>成交编号</dt><dd>${escapeHTML(detail.trade_id)}</dd><dt>委托编号</dt><dd>${escapeHTML(detail.order_id)}</dd><dt>时间</dt><dd>${formatTime(new Date(Number(detail.event_ts) * 1000).toISOString(), true)}</dd><dt>合约</dt><dd>${escapeHTML(detail.contract)}</dd><dt>来源频道消息</dt><dd>${detail.message_id ? `#${escapeHTML(detail.message_id)} · ${escapeHTML(detail.source_message || "原始消息已清理")}` : "待核对"}</dd><dt>委托成交数量</dt><dd>${escapeHTML(detail.signed_size)}</dd><dt>成交价格</dt><dd>${fmtMoney(detail.price)}</dd><dt>交易盈亏</dt><dd>${fmtMoney(detail.realized_pnl)}</dd><dt>手续费</dt><dd>${fmtMoney(detail.fee)}</dd><dt>状态</dt><dd>${historyStatusText(detail.status)}</dd><dt>Gate 返回记录</dt><dd><code>${escapeHTML(JSON.stringify(source))}</code></dd></dl>`;
+    $("#tradeHistoryDetail").showModal();
+  } catch (error) { toast(error.message, true); }
 }
 
 function updateTradeRecordControls() {
@@ -1133,6 +1313,52 @@ function initEvents() {
   $("#sidebarBackdrop").addEventListener("click", closeMobileNavigation);
   window.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMobileNavigation(); });
   $$('[data-trade-tab]').forEach((button) => button.addEventListener("click", () => switchTradeTab(button.dataset.tradeTab)));
+  $("#tradeHistoryApply").addEventListener("click", () => { appState.tradeHistoryPage = 1; loadTradeHistory(); });
+  $("#tradeHistorySync").addEventListener("click", syncTradeHistory);
+  $("#tradeHistorySavePrincipal").addEventListener("click", saveTradeHistoryPrincipal);
+  $("#tradeHistoryExport").addEventListener("click", () => {
+    const params = historyParams();
+    window.location.href = `/api/trade/history/export?${params}`;
+  });
+  $("#tradeHistoryPageSize").addEventListener("change", (event) => {
+    appState.tradeHistoryPageSize = Number(event.target.value);
+    appState.tradeHistoryPage = 1;
+    loadTradeHistory();
+  });
+  $("#tradeHistoryPrev").addEventListener("click", () => {
+    appState.tradeHistoryPage = Math.max(1, appState.tradeHistoryPage - 1);
+    loadTradeHistory();
+  });
+  $("#tradeHistoryNext").addEventListener("click", () => {
+    appState.tradeHistoryPage += 1;
+    loadTradeHistory();
+  });
+  $$('[data-history-metric]').forEach((button) => button.addEventListener("click", () => {
+    appState.tradeHistoryMetric = button.dataset.historyMetric;
+    $$('[data-history-metric]').forEach((item) => {
+      const active = item === button;
+      item.classList.toggle("btn-primary", active);
+      item.classList.toggle("active", active);
+      item.classList.toggle("btn-outline-secondary", !active);
+      item.setAttribute("aria-pressed", String(active));
+    });
+    renderHistoryChart(appState.tradeHistorySummary);
+  }));
+  $$('[data-history-kind]').forEach((button) => button.addEventListener("click", () => {
+    appState.tradeHistoryKind = button.dataset.historyKind;
+    appState.tradeHistoryPage = 1;
+    $$('[data-history-kind]').forEach((item) => {
+      const active = item === button;
+      item.classList.toggle("is-active", active);
+      item.classList.toggle("active", active);
+      item.setAttribute("aria-selected", String(active));
+    });
+    loadTradeHistory();
+  }));
+  $("#tradeHistoryBody").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-history-detail]");
+    if (button) showTradeHistoryDetail(button.dataset.historyDetail);
+  });
   $("#tradeRecordsBody").addEventListener("click", (event) => {
     const review = event.target.closest("[data-review-fingerprint]");
     if (review) openManagedReview(review.dataset.reviewFingerprint, review.dataset.reviewEnv);

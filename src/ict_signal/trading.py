@@ -238,6 +238,18 @@ class GateFuturesClient:
             params["contract"] = contract
         return await self._request("GET", "/futures/usdt/orders", params=params, retry=True)
 
+    async def get_personal_trades(self, start: int, end: int, *, limit: int = 1000,
+                                  offset: int = 0, contract: str | None = None) -> Any:
+        params: dict[str, Any] = {"from": start, "to": end, "limit": limit, "offset": offset}
+        if contract:
+            params["contract"] = contract
+        return await self._request("GET", "/futures/usdt/my_trades_timerange", params=params, retry=True)
+
+    async def get_account_book(self, start: int, end: int, *, limit: int = 1000,
+                               offset: int = 0) -> Any:
+        return await self._request("GET", "/futures/usdt/account_book",
+                                   params={"from": start, "to": end, "limit": limit, "offset": offset}, retry=True)
+
     async def get_price_orders(self, status: str = "open", contract: str | None = None, limit: int = 100) -> Any:
         params: dict[str, Any] = {"status": status, "limit": limit}
         if contract:

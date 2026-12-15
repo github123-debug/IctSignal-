@@ -141,11 +141,82 @@ class SignalStore:
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY(env, operation_key)
             );
+            CREATE TABLE IF NOT EXISTS history_settings (
+                account_scope TEXT PRIMARY KEY,
+                principal TEXT,
+                start_ts INTEGER,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS trade_executions (
+                account_scope TEXT NOT NULL,
+                trade_id TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                contract TEXT NOT NULL,
+                event_ts REAL NOT NULL,
+                signed_size TEXT NOT NULL,
+                close_size TEXT NOT NULL,
+                price TEXT NOT NULL,
+                fee TEXT NOT NULL,
+                point_fee TEXT NOT NULL,
+                direction TEXT,
+                action TEXT,
+                chat_id INTEGER,
+                message_id INTEGER,
+                fingerprint TEXT,
+                realized_pnl TEXT,
+                status TEXT NOT NULL,
+                raw TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(account_scope, trade_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_trade_executions_time
+                ON trade_executions(account_scope, event_ts DESC);
+            CREATE TABLE IF NOT EXISTS trade_cashflows (
+                account_scope TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                event_ts REAL NOT NULL,
+                contract TEXT,
+                trade_id TEXT,
+                flow_type TEXT NOT NULL,
+                currency TEXT NOT NULL DEFAULT 'USDT',
+                amount TEXT NOT NULL,
+                direction TEXT,
+                fingerprint TEXT,
+                chat_id INTEGER,
+                message_id INTEGER,
+                status TEXT NOT NULL,
+                raw TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(account_scope, record_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_trade_cashflows_time
+                ON trade_cashflows(account_scope, event_ts DESC);
+            CREATE TABLE IF NOT EXISTS history_sync_state (
+                account_scope TEXT PRIMARY KEY,
+                covered_from INTEGER,
+                covered_to INTEGER,
+                synced_at TEXT,
+                status TEXT NOT NULL DEFAULT 'never',
+                error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS history_key_scopes (
+                env TEXT NOT NULL,
+                key_fingerprint TEXT NOT NULL,
+                account_scope TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(env,key_fingerprint)
+            );
             """
         )
         columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(agent_decisions)")}
         if "llm_metadata" not in columns:
             self.connection.execute("ALTER TABLE agent_decisions ADD COLUMN llm_metadata TEXT")
+        cashflow_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(trade_cashflows)")}
+        if "direction" not in cashflow_columns:
+            self.connection.execute("ALTER TABLE trade_cashflows ADD COLUMN direction TEXT")
+        sync_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(history_sync_state)")}
+        if "covered_to" not in sync_columns:
+            self.connection.execute("ALTER TABLE history_sync_state ADD COLUMN covered_to INTEGER")
         for row in self.connection.execute("SELECT env,fingerprint,state FROM managed_trades").fetchall():
             state = json.loads(row["state"])
             if "first_reduce_done" not in state or "second_reduce_done" not in state:
@@ -614,6 +685,177 @@ class SignalStore:
             (env, action, len(prefix), prefix),
         ).fetchall()
         return [self.trade_operation(env, row['operation_key']) for row in rows]
+
+    def trade_history_sources(self, env: str) -> dict:
+        trades = []
+        for row in self.connection.execute(
+            'SELECT fingerprint,chat_id,message_id,contract,status,state FROM managed_trades WHERE env=?', (env,)
+        ):
+            state = json.loads(row['state'])
+            trades.append({**dict(row), 'state': state})
+        operations = []
+        for row in self.connection.execute(
+            'SELECT * FROM trade_operations WHERE env=? AND response IS NOT NULL', (env,)
+        ):
+            item = dict(row)
+            item['request'] = json.loads(item['request'])
+            item['response'] = json.loads(item['response'])
+            operations.append(item)
+        return {'trades': trades, 'operations': operations}
+
+    def has_external_trade_activity(self, account_scope: str, contract: str, start_ts: float,
+                                    end_ts: float, fingerprint: str) -> bool:
+        row=self.connection.execute(
+            '''SELECT 1 FROM trade_executions WHERE account_scope=? AND contract=?
+            AND event_ts>=? AND event_ts<=? AND (fingerprint IS NULL OR fingerprint<>?) LIMIT 1''',
+            (account_scope,contract,start_ts,end_ts,fingerprint),
+        ).fetchone()
+        return row is not None
+
+    def bind_history_key(self, env: str, key_fingerprint: str, account_scope: str) -> None:
+        self.connection.execute(
+            '''INSERT INTO history_key_scopes(env,key_fingerprint,account_scope) VALUES (?,?,?)
+            ON CONFLICT(env,key_fingerprint) DO UPDATE SET account_scope=excluded.account_scope,
+            updated_at=CURRENT_TIMESTAMP''', (env,key_fingerprint,account_scope),
+        )
+        self.connection.commit()
+
+    def history_scope_for_key(self, env: str, key_fingerprint: str) -> str | None:
+        row=self.connection.execute(
+            'SELECT account_scope FROM history_key_scopes WHERE env=? AND key_fingerprint=?',
+            (env,key_fingerprint),
+        ).fetchone()
+        return row['account_scope'] if row else None
+
+    def upsert_trade_execution(self, account_scope: str, item: dict) -> None:
+        columns = ('trade_id','order_id','contract','event_ts','signed_size','close_size','price',
+                   'fee','point_fee','direction','action','chat_id','message_id','fingerprint',
+                   'realized_pnl','status','raw')
+        values = [item.get(column) for column in columns]
+        self.connection.execute(
+            f'''INSERT INTO trade_executions(account_scope,{','.join(columns)})
+                VALUES ({','.join('?' for _ in range(len(columns)+1))})
+                ON CONFLICT(account_scope,trade_id) DO UPDATE SET
+                order_id=excluded.order_id,contract=excluded.contract,event_ts=excluded.event_ts,
+                signed_size=excluded.signed_size,close_size=excluded.close_size,price=excluded.price,
+                fee=excluded.fee,point_fee=excluded.point_fee,direction=excluded.direction,
+                action=excluded.action,chat_id=excluded.chat_id,message_id=excluded.message_id,
+                fingerprint=excluded.fingerprint,realized_pnl=excluded.realized_pnl,
+                status=excluded.status,raw=excluded.raw,updated_at=CURRENT_TIMESTAMP''',
+            [account_scope, *values],
+        )
+
+    def upsert_trade_cashflow(self, account_scope: str, item: dict) -> None:
+        columns = ('record_id','event_ts','contract','trade_id','flow_type','currency','amount','direction',
+                   'fingerprint','chat_id','message_id','status','raw')
+        self.connection.execute(
+            f'''INSERT INTO trade_cashflows(account_scope,{','.join(columns)})
+                VALUES ({','.join('?' for _ in range(len(columns)+1))})
+                ON CONFLICT(account_scope,record_id) DO UPDATE SET
+                event_ts=excluded.event_ts,contract=excluded.contract,trade_id=excluded.trade_id,
+                flow_type=excluded.flow_type,currency=excluded.currency,amount=excluded.amount,
+                direction=excluded.direction,fingerprint=excluded.fingerprint,chat_id=excluded.chat_id,message_id=excluded.message_id,
+                status=excluded.status,raw=excluded.raw,updated_at=CURRENT_TIMESTAMP''',
+            [account_scope, *(item.get(column) for column in columns)],
+        )
+
+    def trade_history_settings(self, account_scope: str) -> dict:
+        row = self.connection.execute(
+            'SELECT * FROM history_settings WHERE account_scope=?', (account_scope,)
+        ).fetchone()
+        return dict(row) if row else {'account_scope': account_scope, 'principal': None, 'start_ts': None}
+
+    def save_trade_history_settings(self, account_scope: str, principal: str | None, start_ts: int | None) -> None:
+        self.connection.execute(
+            '''INSERT INTO history_settings(account_scope,principal,start_ts) VALUES (?,?,?)
+            ON CONFLICT(account_scope) DO UPDATE SET principal=excluded.principal,
+            start_ts=excluded.start_ts,updated_at=CURRENT_TIMESTAMP''',
+            (account_scope, principal, start_ts),
+        )
+        self.connection.commit()
+
+    def trade_history_sync_state(self, account_scope: str) -> dict:
+        row = self.connection.execute(
+            'SELECT * FROM history_sync_state WHERE account_scope=?', (account_scope,)
+        ).fetchone()
+        return dict(row) if row else {'account_scope': account_scope, 'status': 'never', 'covered_to': None}
+
+    def save_trade_history_sync_state(self, account_scope: str, **values) -> None:
+        current = self.trade_history_sync_state(account_scope)
+        current.update(values)
+        self.connection.execute(
+            '''INSERT INTO history_sync_state(account_scope,covered_from,covered_to,synced_at,status,error)
+            VALUES (?,?,?,?,?,?) ON CONFLICT(account_scope) DO UPDATE SET
+            covered_from=excluded.covered_from,synced_at=excluded.synced_at,
+            covered_to=COALESCE(excluded.covered_to,history_sync_state.covered_to),
+            status=excluded.status,error=excluded.error''',
+            (account_scope,current.get('covered_from'),current.get('covered_to'),current.get('synced_at'),
+             current.get('status','never'),current.get('error')),
+        )
+        self.connection.commit()
+
+    def trade_history_page(self, account_scope: str, *, start_ts: int, end_ts: int,
+                           contract: str = '', direction: str = '', action: str = '', status: str = '',
+                           page: int = 1, page_size: int = 50) -> tuple[list[dict], int]:
+        clauses = ['account_scope=?','event_ts>=?','event_ts<?']
+        params: list = [account_scope,start_ts,end_ts]
+        for column,value in (('contract',contract),('direction',direction),('action',action),('status',status)):
+            if value:
+                clauses.append(f'{column}=?')
+                params.append(value)
+        where=' AND '.join(clauses)
+        total=self.connection.execute(f'SELECT COUNT(*) FROM trade_executions WHERE {where}',params).fetchone()[0]
+        rows=self.connection.execute(
+            f'SELECT * FROM trade_executions WHERE {where} ORDER BY event_ts DESC,trade_id DESC LIMIT ? OFFSET ?',
+            [*params,page_size,(page-1)*page_size],
+        ).fetchall()
+        return [dict(row) for row in rows],total
+
+    def trade_cashflow_page(self, account_scope: str, *, start_ts: int, end_ts: int,
+                            contract: str = '', direction: str = '', flow_type: str = '', status: str = '',
+                            page: int = 1, page_size: int = 50) -> tuple[list[dict], int]:
+        clauses=['account_scope=?','event_ts>=?','event_ts<?']
+        params: list=[account_scope,start_ts,end_ts]
+        for column,value in (('contract',contract),('direction',direction),('flow_type',flow_type),('status',status)):
+            if value:
+                clauses.append(f'{column}=?')
+                params.append(value)
+        where=' AND '.join(clauses)
+        total=self.connection.execute(f'SELECT COUNT(*) FROM trade_cashflows WHERE {where}',params).fetchone()[0]
+        rows=self.connection.execute(
+            f'SELECT * FROM trade_cashflows WHERE {where} ORDER BY event_ts DESC,record_id DESC LIMIT ? OFFSET ?',
+            [*params,page_size,(page-1)*page_size],
+        ).fetchall()
+        return [dict(row) for row in rows],total
+
+    def trade_history_all(self, account_scope: str, *, start_ts: int, end_ts: int,
+                          contract: str = '', direction: str = '', action: str = '', status: str = '') -> tuple[list[dict],list[dict]]:
+        clauses=['account_scope=?','event_ts>=?','event_ts<?']
+        params: list=[account_scope,start_ts,end_ts]
+        for column,value in (('contract',contract),('direction',direction),('action',action),('status',status)):
+            if value:
+                clauses.append(f'{column}=?')
+                params.append(value)
+        where=' AND '.join(clauses)
+        rows=[dict(row) for row in self.connection.execute(
+            f'SELECT * FROM trade_executions WHERE {where} ORDER BY event_ts,trade_id',params
+        ).fetchall()]
+        flow_clauses=['account_scope=?','event_ts>=?','event_ts<?']
+        flow_params: list=[account_scope,start_ts,end_ts]
+        if contract:
+            flow_clauses.append('contract=?')
+            flow_params.append(contract)
+        flow_where=' AND '.join(flow_clauses)
+        flows=[dict(row) for row in self.connection.execute(
+            f'SELECT * FROM trade_cashflows WHERE {flow_where} ORDER BY event_ts',flow_params
+        ).fetchall()]
+        if direction:
+            flows=[row for row in flows if row.get('direction') == direction]
+        if status:
+            flows=[row for row in flows if row.get('status') == status]
+        if action:
+            flows=[]
+        return rows,flows
 
     def close(self) -> None:
         self.connection.close()

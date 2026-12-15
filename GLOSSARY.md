@@ -51,3 +51,23 @@ _Avoid_: Settings update, environment version
 **Live Baseline**:
 The current closed-market state from which a newly started or restored scan begins observing future sequences without emitting earlier historical patterns.
 _Avoid_: Backfill, replay point
+
+## Operator Channel Trading Language
+
+These terms describe operator-controlled channel trading, whose product boundary is recorded in ADR 0010.
+
+**Channel Copy Trading**:
+Trading in the operator's own exchange account in response to instructions from a monitored Telegram channel. It excludes orders placed manually through the dashboard or the exchange application.
+_Avoid_: Signal delivery, manual trading
+
+**Realized Net PnL**:
+The confirmed result of executed trading after accounting for attributable trading fees and funding payments. It excludes changes in the market value of the remaining open position.
+_Avoid_: Floating profit, price return, account balance change
+
+**Unrealized PnL**:
+The change in market value of an open position relative to its entry cost, before that position is closed. It is distinct from Realized Net PnL.
+_Avoid_: Realized profit, settled profit
+
+**Execution**:
+One exchange-confirmed fill of an order, which may open, add to, reduce, or close a position. A single order can have multiple Executions; each Execution is a separate historical record.
+_Avoid_: Submitted order, signal, position lifecycle

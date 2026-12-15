@@ -13,7 +13,8 @@ from uuid import uuid4
 BUSINESS_TABLES = (
     'tg_messages', 'tg_state', 'trade_log',
     'auto_trades', 'managed_trades', 'agent_decisions', 'channel_trade_records', 'trade_operations',
-    'deleted_channel_trade_records', 'channel_inbox', 'automation_alerts',
+    'deleted_channel_trade_records', 'channel_inbox', 'automation_alerts', 'history_settings',
+    'trade_executions', 'trade_cashflows', 'history_sync_state', 'history_key_scopes',
 )
 TERMINAL_TRADE_STATUSES = {'closed', 'error', 'cancelled', 'missed'}
 REVIEW_CONFIRMATION = '确认无持仓及挂单'
