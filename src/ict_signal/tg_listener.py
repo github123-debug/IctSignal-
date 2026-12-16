@@ -122,7 +122,7 @@ def normalize_message(
         return None
     if getattr(message, "action", None) is not None:
         return None
-    text = str(getattr(message, "message", "") or "")
+    text = str(getattr(message, "message", None) or getattr(message, "raw_text", "") or "")
     media_type = _media_type(message)
     if not text and not media_type:
         return None
@@ -143,6 +143,7 @@ def normalize_message(
         "media_type": media_type,
         "media_name": _media_name(message),
         "reply_to_message_id": int(reply_to) if reply_to else None,
+        "grouped_id": int(getattr(message, "grouped_id", 0) or 0) or None,
         "edited_ts": _to_ms(getattr(message, "edit_date", None)),
         "is_outgoing": bool(getattr(message, "out", False)),
         **fields,
@@ -402,6 +403,9 @@ class TelegramGroupListener:
         client.add_event_handler(
             self._on_edit_message, events.MessageEdited(chats=entity)
         )
+        client.add_event_handler(
+            self._on_deleted_message, events.MessageDeleted(chats=entity)
+        )
 
         self._state = STATE_CONNECTED
         self._last_error = None
@@ -466,6 +470,38 @@ class TelegramGroupListener:
             ) from direct_error
 
     # -------------------------------------------------------------- handlers
+    async def _cache_reply_target(self, chat_id: int, reply_id: int | None) -> None:
+        if not reply_id or self.store.tg_message(chat_id, int(reply_id)) is not None:
+            return
+        client = self._client
+        if client is None:
+            return
+        try:
+            # Fetch the full Telegram object when the reply target was missed
+            # locally (albums and media replies can arrive out of order).
+            message = await client.get_messages(chat_id, ids=int(reply_id))
+        except Exception:
+            LOGGER.debug("Could not fetch replied Telegram message %s", reply_id, exc_info=True)
+            return
+        if isinstance(message, (list, tuple)):
+            message = message[0] if message else None
+        if message is None:
+            return
+        sender = getattr(message, "sender", None)
+        if sender is None:
+            try:
+                sender = await client.get_entity(getattr(message, "sender_id", None))
+            except Exception:
+                sender = None
+        data = normalize_message(message, chat_id, sender)
+        if data is None:
+            return
+        self.store.insert_tg_message(data)
+        from .trade_records import record_channel_signal
+        record_channel_signal(
+            self.store, getattr(self.settings, "trading_scope", self.settings.trading_env), data
+        )
+
     async def _on_new_message(self, event: Any) -> None:
         try:
             if self._chat_id is not None and event.chat_id != self._chat_id:
@@ -482,6 +518,7 @@ class TelegramGroupListener:
             data = normalize_message(event.message, event.chat_id, sender)
             if data is None:
                 return
+            await self._cache_reply_target(event.chat_id, data.get("reply_to_message_id"))
             stored = self.store.insert_tg_message(data)
             from .trade_records import record_channel_signal
             record_channel_signal(
@@ -512,6 +549,7 @@ class TelegramGroupListener:
             data = normalize_message(event.message, event.chat_id, sender)
             if data is None:
                 return
+            await self._cache_reply_target(event.chat_id, data.get("reply_to_message_id"))
             stored = self.store.update_tg_message(data)
             if (stored and data.get("reply_to_message_id") and self._message_handler is not None
                     and self._state == STATE_CONNECTED):
@@ -520,3 +558,24 @@ class TelegramGroupListener:
                 task.add_done_callback(self._handler_tasks.discard)
         except Exception:  # noqa: BLE001
             LOGGER.exception("Failed to update edited Telegram message")
+
+    async def _on_deleted_message(self, event: Any) -> None:
+        chat_id = getattr(event, "chat_id", None)
+        # Delete updates for basic groups can omit the peer entirely. In that
+        # case we cannot safely associate globally-scoped message IDs with the
+        # configured chat, so leave the managed order untouched.
+        if chat_id is None or (self._chat_id is not None and int(chat_id) != self._chat_id):
+            return
+        handler = self._message_handler
+        callback = getattr(handler, "__self__", None)
+        deleted_handler = getattr(callback, "handle_deleted_messages", None)
+        if not callable(deleted_handler):
+            return
+        deleted_ids = tuple(int(value) for value in (getattr(event, "deleted_ids", None) or ()))
+        if not deleted_ids:
+            return
+        task = asyncio.create_task(
+            deleted_handler(int(chat_id), deleted_ids), name="tg-deleted-message-agent"
+        )
+        self._handler_tasks.add(task)
+        task.add_done_callback(self._handler_tasks.discard)

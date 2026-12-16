@@ -11,6 +11,23 @@ from .trading import explain_trading_error
 _NUM = r"\d+(?:\.\d+)?"
 
 
+def explicit_reentry(text: str) -> bool:
+    """Require a current, affirmative re-entry instruction in the channel text."""
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith(">")]
+    unquoted = "\n".join(lines)
+    unquoted = re.sub(r"[\"“‘「『][^\"”’」』]*[\"”’」』]", "", unquoted)
+    affirmative = re.compile(
+        r"(?:可|可以|允许|允許|仍可|仍可以|还能|還能)\s*(?:再次|重新|二次)\s*(?:进场|進場|入场|入場|开仓|開倉|做多|做空|进多|進多|进空|進空)"
+        r"|(?:回到|回落到|反弹到|反彈到|回归|回歸)[^。！？!?\n]{0,60}(?:仍可|还可|還可|可以|可继续|可繼續)\s*(?:进空|進空|进多|進多|做空|做多|进场|進場|入场|入場)"
+    )
+    for clause in re.split(r"[。！？!?，,；;\n]", unquoted):
+        if re.search(r"不能|不可|不可以|不建议|不建議|不要|禁止|暂不|暫不|不再|不用|无需|無需|勿", clause):
+            continue
+        if affirmative.search(clause):
+            return True
+    return False
+
+
 def parse_entry_range(text: str) -> tuple[float | None, float | None]:
     """Parse an entry price or a symmetric ``base +/- offset`` range.
 
@@ -129,11 +146,23 @@ def trade_record_view(row: dict, decision: dict | None, managed: dict | None) ->
         view['breakeven_done'] = bool(managed.get('breakeven_done'))
         view['first_reduce_done'] = bool(managed.get('first_reduce_done'))
         view['second_reduce_done'] = bool(managed.get('second_reduce_done'))
+        for key in ('notify_count', 'reentry_of', 'sizing_mode', 'risk_budget_usdt'):
+            if key in managed:
+                view[key] = managed[key]
+        if managed.get('reentry_of'):
+            view.update(price=managed.get('price'), entry_min=managed.get('entry_min'),
+                        entry_max=managed.get('entry_max'), sl=managed.get('stop_price'),
+                        take_profits=managed.get('take_profits'), leverage=managed.get('leverage'),
+                        order_type=managed.get('order_type'))
         if managed.get('manual_review'):
             view['reason'] = '人工核对结案：' + managed['manual_review']['note']
         if managed.get('status') == 'missed':
             view.update(execution_status='missed', fill_status='unfilled', filled_size=0,
                         reason=managed.get('missed_reason') or '行情已到达目标，未成交入场单已撤销')
+            return view
+        if managed.get('status') == 'cancelled':
+            view.update(execution_status='cancelled', fill_status='unfilled', filled_size=0,
+                        reason=managed.get('cancelled_reason') or '未成交入场信号已撤回，委托已取消')
             return view
         requested, filled = view['requested_size'] or 0, view['filled_size'] or 0
         if view['entry_order_id']:

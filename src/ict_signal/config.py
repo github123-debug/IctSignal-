@@ -64,7 +64,7 @@ class Settings:
     auto_trade_max_leverage: int = 100
     auto_trade_max_position_pct: float = 10.0
     auto_trade_min_confidence: float = 0.9
-    auto_trade_tp1_reduce_pct: float = 80.0
+    auto_trade_tp1_reduce_pct: float = 70.0
     auto_trade_monitor_seconds: int = 3
     auto_trade_reduce_timeout_seconds: int = 30
     log_level: str = "INFO"
@@ -110,7 +110,7 @@ class Settings:
             auto_trade_max_leverage=_optional_int("AUTO_TRADE_MAX_LEVERAGE", 100),
             auto_trade_max_position_pct=_optional_float("AUTO_TRADE_MAX_POSITION_PCT", 10.0),
             auto_trade_min_confidence=_optional_float("AUTO_TRADE_MIN_CONFIDENCE", 0.9),
-            auto_trade_tp1_reduce_pct=_optional_float("AUTO_TRADE_TP1_REDUCE_PCT", 80.0),
+            auto_trade_tp1_reduce_pct=_optional_float("AUTO_TRADE_TP1_REDUCE_PCT", 70.0),
             auto_trade_monitor_seconds=_optional_int("AUTO_TRADE_MONITOR_SECONDS", 3),
             auto_trade_reduce_timeout_seconds=_optional_int("AUTO_TRADE_REDUCE_TIMEOUT_SECONDS", 30),
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -196,8 +196,8 @@ class Settings:
             raise ValueError("AUTO_TRADE_MAX_POSITION_PCT must be in (0,100]")
         if not 0 <= self.auto_trade_min_confidence <= 1:
             raise ValueError("AUTO_TRADE_MIN_CONFIDENCE must be between 0 and 1")
-        if self.auto_trade_tp1_reduce_pct != 80:
-            raise ValueError("AUTO_TRADE_TP1_REDUCE_PCT is fixed at 80 for this strategy")
+        if self.auto_trade_tp1_reduce_pct != 70:
+            raise ValueError("AUTO_TRADE_TP1_REDUCE_PCT is fixed at 70 for this strategy")
         if not 1 <= self.auto_trade_monitor_seconds <= 60:
             raise ValueError("AUTO_TRADE_MONITOR_SECONDS must be between 1 and 60")
         if not 1 <= self.auto_trade_reduce_timeout_seconds <= 3600:

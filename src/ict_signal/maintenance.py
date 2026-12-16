@@ -15,6 +15,7 @@ BUSINESS_TABLES = (
     'auto_trades', 'managed_trades', 'agent_decisions', 'channel_trade_records', 'trade_operations',
     'deleted_channel_trade_records', 'channel_inbox', 'automation_alerts', 'history_settings',
     'trade_executions', 'trade_cashflows', 'history_sync_state', 'history_key_scopes',
+    'managed_trade_message_aliases', 'managed_trade_album_groups',
 )
 TERMINAL_TRADE_STATUSES = {'closed', 'error', 'cancelled', 'missed'}
 REVIEW_CONFIRMATION = '确认无持仓及挂单'
@@ -138,8 +139,9 @@ async def resolve_managed_review(store, client, env: str, fingerprint: str, note
 def pending_trade_warnings(connection: sqlite3.Connection) -> list[str]:
     blockers = []
     for table, label in (('managed_trades', '受管订单'), ('auto_trades', '旧版自动订单')):
+        terminal = "'closed','error','cancelled','missed'" if table == 'managed_trades' else "'closed','error','missed'"
         count = connection.execute(
-            f"SELECT COUNT(*) FROM {table} WHERE status NOT IN ('closed','error','cancelled','missed')"
+            f"SELECT COUNT(*) FROM {table} WHERE status NOT IN ({terminal})"
         ).fetchone()[0]
         if count:
             blockers.append(f'存在 {count} 条未结束或待核对的{label}')

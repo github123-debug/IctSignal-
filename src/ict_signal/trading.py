@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -43,6 +44,12 @@ def explain_trading_error(value: Any) -> str:
         if text and text != "CONTRACT_NOT_FOUND" and not text.startswith("{"):
             return text if "CONTRACT_NOT_FOUND" in text else f"{text}（CONTRACT_NOT_FOUND）"
         return "当前交易环境无法查询该合约（CONTRACT_NOT_FOUND）"
+    if label == "LEVERAGE_EXCEEDED" or "LEVERAGE_EXCEEDED" in text:
+        match = re.search(r"(?:limit|范围)\s*\[\s*(\d+)\s*,\s*(\d+)\s*\]", text)
+        if match:
+            lower, upper = match.groups()
+            return f"Gate 拒绝设置杠杆：当前合约允许 {lower}-{upper} 倍，请将杠杆调整到不超过 {upper} 倍"
+        return "Gate 拒绝设置杠杆：请求值超出当前合约允许范围"
     if text == "加仓必须明确正整数数量":
         return "加仓需明确正整数张数或当前仓位比例，例如：加仓5%"
     return text
@@ -75,7 +82,7 @@ def symbol_name(contract: str) -> str:
 @dataclass(frozen=True, slots=True)
 class TradeIntent:
     is_trading: bool
-    action: str  # open | add | reduce | close | cancel | move_stop | ignore | review
+    action: str  # open | reopen | add | reduce | close | cancel | move_stop | ignore | review
     contract: str
     direction: str = ""  # long | short
     size: float | None = None
@@ -100,6 +107,8 @@ class TradeIntent:
     tp_level_reached: int | None = None
     close_ratio: float | None = None
     move_sl_to: str = "NONE"
+    reentry_confirmed: bool = False
+    reply_target_fingerprint: str | None = None
 
 
 class GateFuturesClient:
@@ -299,6 +308,34 @@ class GateFuturesClient:
         """Configure cross margin and confirm it before allowing an entry."""
         if type(leverage) is not int or not 1 <= leverage <= 100:
             raise TradingError("全仓杠杆必须为 1 至 100 的整数")
+
+        # Gate's leverage range is contract- and risk-tier-specific.  Check
+        # it before changing the position so an invalid request cannot reach
+        # the exchange, and use the position limit when it is lower than the
+        # static contract limit.
+        contract_info = await self.get_contract(contract)
+        current_position = await self.get_position(contract)
+        limits: list[tuple[str, int]] = []
+        for row in (contract_info, current_position):
+            if not isinstance(row, dict):
+                continue
+            for field in ("leverage_min", "leverage_max"):
+                raw = row.get(field)
+                try:
+                    parsed = Decimal(str(raw))
+                except (InvalidOperation, TypeError, ValueError):
+                    continue
+                if parsed.is_finite() and parsed == parsed.to_integral_value() and parsed > 0:
+                    limits.append((field, int(parsed)))
+        minimums = [value for field, value in limits if field == "leverage_min"]
+        maximums = [value for field, value in limits if field == "leverage_max"]
+        minimum = max(minimums, default=1)
+        maximum = min(maximums, default=100)
+        if leverage < minimum or leverage > maximum:
+            raise TradingError(
+                f"{contract} 杠杆 {leverage}x 超出交易所范围 [{minimum}, {maximum}]",
+                label="LEVERAGE_EXCEEDED",
+            )
         await self._request(
             "POST", f"/futures/usdt/positions/{contract}/leverage",
             params={"leverage": "0", "cross_leverage_limit": str(leverage)},

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import re
 import time
 from dataclasses import asdict, replace
 from typing import Any
@@ -65,30 +67,120 @@ class MessageTrader:
                 self._last_error = f"Trade monitor: {type(exc).__name__}"
             await asyncio.sleep(max(3, min(5, self.settings.auto_trade_monitor_seconds)))
 
-    def _reply_context(self, context: dict, chat_id: int, reply_id: int, message_id: int) -> None:
+    @staticmethod
+    def _signal_code(text: str) -> str | None:
+        match = re.search(r"(?<![A-Za-z0-9])(\d{4}-\d{2})(?!\d)", text)
+        return match.group(1) if match else None
+
+    @staticmethod
+    def _trade_source(store: Any, trade: dict) -> dict:
+        source = store.tg_message(int(trade["chat_id"]), int(trade["message_id"]))
+        if source:
+            source = dict(source)
+        else:
+            source = {"chat_id": trade["chat_id"], "message_id": trade["message_id"],
+                      "text": trade.get("source_text") or "", "sent_ts": trade.get("submitted_at")}
+        if not source.get("text"):
+            source["text"] = trade.get("source_text") or ""
+        return source
+
+    async def _reply_context(self, context: dict, chat_id: int, reply_id: int,
+                             message_id: int, message_text: str = "") -> None:
         context["reply_to_message_id"] = reply_id
         context["reply"] = self.store.tg_message(chat_id, reply_id) if reply_id < message_id else None
+        if context["reply"] is not None:
+            context["reply"] = dict(context["reply"])
         original = context["reply"]
         seen = {message_id}
+        trades = context.get("managed_trades", [])
+        targets = {}
+        for row in trades:
+            for alias in row.get("alias_message_ids", [row.get("message_id")]):
+                if type(alias) is int:
+                    targets.setdefault(alias, row)
+        target = targets.get(reply_id)
+        chain_text: list[str] = [message_text]
         for _ in range(16):
             if not original or original["message_id"] in seen:
-                original = None
                 break
+            chain_text.append(str(original.get("text") or ""))
+            target = target or targets.get(int(original["message_id"]))
             seen.add(original["message_id"])
             parent = original.get("reply_to_message_id")
             if not parent:
                 break
             if parent >= original["message_id"]:
-                original = None
                 break
-            original = self.store.tg_message(chat_id, parent)
-        else:
-            original = None
+            parent_message = self.store.tg_message(chat_id, int(parent))
+            original = dict(parent_message) if parent_message else None
+
+        active = [row for row in trades if row.get("status") not in {"closed", "cancelled", "error", "missed"}]
+        if target is None:
+            reference = "\n".join(text for text in chain_text if text)
+            code = self._signal_code(reference)
+            if code:
+                code_matches = [row for row in active
+                                if row.get("signal_code") == code
+                                or code in str(row.get("source_text") or "")]
+                if len(code_matches) == 1:
+                    target = code_matches[0]
+            if target is None and not code:
+                symbols = set()
+                for row in active:
+                    base = str(row.get("contract") or "").replace("_USDT", "").replace("USDT", "")
+                    if base and re.search(rf"(?<![A-Za-z0-9]){re.escape(base)}(?:_?USDT)?(?![A-Za-z0-9])",
+                                          reference, re.IGNORECASE):
+                        live = row.get("live_position")
+                        try:
+                            size = float(live.get("size")) if isinstance(live, dict) else 0
+                        except (TypeError, ValueError):
+                            size = 0
+                        if math.isfinite(size) and size != 0:
+                            symbols.add(row["fingerprint"])
+                symbol_matches = [row for row in active if row.get("fingerprint") in symbols]
+                if len(symbol_matches) == 1:
+                    target = symbol_matches[0]
+
+        if target is not None:
+            refresh = getattr(getattr(self, "executor", None), "refresh_reply_target", None)
+            if callable(refresh):
+                try:
+                    refreshed = await refresh(target["fingerprint"])
+                except Exception:
+                    refreshed = None
+                if isinstance(refreshed, dict) and refreshed.get("state"):
+                    target = refreshed["state"]
+                    target["live_position"] = refreshed.get("position")
+                    context["managed_trades"] = [
+                        target if row.get("fingerprint") == target.get("fingerprint") else row
+                        for row in trades
+                    ]
+                elif refreshed is None:
+                    target = {**target, "live_position": {"error": "Target position refresh failed"}}
+            context["reply_target_fingerprint"] = target.get("fingerprint")
+            original = self._trade_source(self.store, target)
         context["original_signal"] = original
+        live = target.get("live_position") if target else None
+        try:
+            live_size = float(live.get("size")) if isinstance(live, dict) else 0
+        except (TypeError, ValueError):
+            live_size = 0
+        has_live_truth = isinstance(live, dict) and "size" in live and not live.get("error")
+        context["reply_position_available"] = has_live_truth
         context["reply_context_complete"] = bool(
-            original and str(original.get("text") or "").strip()
-            and self.enabled and context.get("positions_available", False)
+            target and str((original or {}).get("text") or "").strip()
+            and self.enabled and has_live_truth and math.isfinite(live_size)
         )
+
+    async def handle_deleted_messages(self, chat_id: int, message_ids: tuple[int, ...]) -> None:
+        if not self.enabled:
+            return
+        async with self._lock:
+            async with self._execution_lock:
+                for message_id in message_ids:
+                    result = await self.executor.cancel_deleted_message(chat_id, message_id)
+                    if result and result.get("status") == "cancelled":
+                        self._last_error = None
 
     async def handle(self, message: dict[str, Any]) -> dict[str, Any]:
         if not self.enabled and not self.recognize_only:
@@ -118,24 +210,27 @@ class MessageTrader:
             intent = None
             model_called = False
             try:
+                reply_id = message.get("reply_to_message_id")
                 if self.enabled:
                     async with self._execution_lock:
-                        await self.executor.reconcile()
-                        context = await self.executor.context(chat_id)
+                        if reply_id:
+                            context = await self.executor.context(chat_id, reconcile=False)
+                        else:
+                            await self.executor.reconcile()
+                            context = await self.executor.context(chat_id)
                 else:
                     context = {'env': env, 'chat_id': chat_id,
                                'managed_trades': self.store.managed_trades(env, chat_id)}
                 history = [dict(row) for row in self.store.tg_messages(
                     limit=20, before_id=message_id, chat_id=chat_id)]
                 context["history"] = list(reversed(history))
-                reply_id = message.get("reply_to_message_id")
                 if reply_id:
-                    self._reply_context(context, chat_id, reply_id, message_id)
+                    await self._reply_context(context, chat_id, reply_id, message_id, text)
                     if not context["reply_context_complete"]:
                         raise LLMError("Reply context incomplete: original signal or exchange position unavailable")
                 model_called = True
                 intent = await self.llm.classify(text, context=context)
-                if message.get("edited_ts") and intent.action in {"open", "add"}:
+                if message.get("edited_ts") and intent.action in {"open", "reopen", "add"}:
                     intent = replace(intent, action="review", requires_review=True,
                                      reason="Edited replies cannot open or add exposure")
                 self._processed += 1

@@ -171,7 +171,7 @@ class DashboardData:
             "trading_env": settings.trading_env,
             "llm_configured": settings.llm_configured,
             "trader": trader_status,
-            "open_trades": [row for row in rows if row["status"] not in {"closed", "missed"}],
+            "open_trades": [row for row in rows if row["status"] not in {"closed", "cancelled", "missed"}],
             "decisions": decisions,
         }
 

@@ -40,6 +40,7 @@ class SignalStore:
                 media_type TEXT,
                 media_name TEXT,
                 reply_to_message_id INTEGER,
+                grouped_id INTEGER,
                 edited_ts INTEGER,
                 is_outgoing INTEGER NOT NULL DEFAULT 0,
                 received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -99,6 +100,22 @@ class SignalStore:
             );
             CREATE INDEX IF NOT EXISTS idx_managed_trades_scope
                 ON managed_trades(env, chat_id, status);
+            CREATE TABLE IF NOT EXISTS managed_trade_album_groups (
+                env TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                grouped_id INTEGER NOT NULL,
+                fingerprint TEXT NOT NULL,
+                PRIMARY KEY(env, chat_id, grouped_id, fingerprint)
+            );
+            CREATE TABLE IF NOT EXISTS managed_trade_message_aliases (
+                env TEXT NOT NULL,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                fingerprint TEXT NOT NULL,
+                PRIMARY KEY(env, chat_id, message_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_trade_alias_fingerprint
+                ON managed_trade_message_aliases(env, fingerprint);
             CREATE TABLE IF NOT EXISTS agent_decisions (
                 env TEXT NOT NULL,
                 chat_id INTEGER NOT NULL,
@@ -217,6 +234,9 @@ class SignalStore:
         sync_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(history_sync_state)")}
         if "covered_to" not in sync_columns:
             self.connection.execute("ALTER TABLE history_sync_state ADD COLUMN covered_to INTEGER")
+        tg_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(tg_messages)")}
+        if "grouped_id" not in tg_columns:
+            self.connection.execute("ALTER TABLE tg_messages ADD COLUMN grouped_id INTEGER")
         for row in self.connection.execute("SELECT env,fingerprint,state FROM managed_trades").fetchall():
             state = json.loads(row["state"])
             if "first_reduce_done" not in state or "second_reduce_done" not in state:
@@ -260,9 +280,9 @@ class SignalStore:
             """
             INSERT OR IGNORE INTO tg_messages(
                 chat_id, message_id, sender_id, sender_name, sender_username,
-                sent_ts, text, media_type, media_name, reply_to_message_id,
+                sent_ts, text, media_type, media_name, reply_to_message_id, grouped_id,
                 edited_ts, is_outgoing
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 message["chat_id"],
@@ -275,10 +295,21 @@ class SignalStore:
                 message.get("media_type"),
                 message.get("media_name"),
                 message.get("reply_to_message_id"),
+                message.get("grouped_id"),
                 message.get("edited_ts"),
                 int(bool(message.get("is_outgoing"))),
             ),
         )
+        grouped_id = message.get("grouped_id")
+        if grouped_id:
+            mappings = self.connection.execute(
+                "SELECT env,fingerprint FROM managed_trade_album_groups WHERE chat_id=? AND grouped_id=?",
+                (message["chat_id"], grouped_id),
+            ).fetchall()
+            self.connection.executemany(
+                "INSERT OR IGNORE INTO managed_trade_message_aliases(env,chat_id,message_id,fingerprint) VALUES (?,?,?,?)",
+                [(row["env"], message["chat_id"], message["message_id"], row["fingerprint"]) for row in mappings],
+            )
         self.connection.commit()
         return cursor.rowcount == 1
 
@@ -288,13 +319,14 @@ class SignalStore:
         cursor = self.connection.execute(
             """
             UPDATE tg_messages SET
-                text = ?, media_type = ?, media_name = ?, edited_ts = ?
+                text = ?, media_type = ?, media_name = ?, grouped_id = COALESCE(?,grouped_id), edited_ts = ?
             WHERE chat_id = ? AND message_id = ?
             """,
             (
                 message.get("text") or "",
                 message.get("media_type"),
                 message.get("media_name"),
+                message.get("grouped_id"),
                 message.get("edited_ts"),
                 message["chat_id"],
                 message["message_id"],
@@ -307,7 +339,12 @@ class SignalStore:
         row = self.connection.execute(
             "SELECT * FROM tg_messages WHERE chat_id=? AND message_id=?", (chat_id, message_id)
         ).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        result = dict(row)
+        # Older databases may not yet have the migrated album field.
+        result.setdefault("grouped_id", None)
+        return result
 
     def tg_max_message_id(self, chat_id: int) -> int:
         row = self.connection.execute(
@@ -600,7 +637,41 @@ class SignalStore:
             query += " AND chat_id = ?"
             params.append(chat_id)
         query += " ORDER BY updated_at DESC"
-        return [json.loads(row["state"]) for row in self.connection.execute(query, params)]
+        results = [json.loads(row["state"]) for row in self.connection.execute(query, params)]
+        for state in results:
+            alias_rows = self.connection.execute(
+                "SELECT message_id FROM managed_trade_message_aliases WHERE env=? AND fingerprint=?",
+                (env, state["fingerprint"]),
+            ).fetchall()
+            alias_ids = {int(row["message_id"]) for row in alias_rows}
+            alias_ids.add(int(state["message_id"]))
+            album_rows = self.connection.execute(
+                "SELECT a.grouped_id FROM managed_trade_album_groups a WHERE a.env=? AND a.fingerprint=?",
+                (env, state["fingerprint"]),
+            ).fetchall()
+            for album in album_rows:
+                siblings = self.connection.execute(
+                    "SELECT message_id FROM tg_messages WHERE chat_id=? AND grouped_id=?",
+                    (state["chat_id"], album["grouped_id"]),
+                ).fetchall()
+                alias_ids.update(int(row["message_id"]) for row in siblings)
+            state["alias_message_ids"] = sorted(alias_ids)
+            signal = self.connection.execute(
+                "SELECT payload,raw_text FROM channel_trade_records WHERE env=? AND chat_id=? AND message_id=?",
+                (env, state["chat_id"], state["message_id"]),
+            ).fetchone()
+            if signal:
+                try:
+                    payload = json.loads(signal["payload"] or "{}")
+                except (TypeError, ValueError):
+                    payload = {}
+                state["signal_code"] = state.get("signal_code") or payload.get("signal_code")
+                state["source_text"] = state.get("source_text") or signal["raw_text"] or ""
+            if not state.get("source_text"):
+                source = self.tg_message(state["chat_id"], state["message_id"])
+                if source:
+                    state["source_text"] = source.get("text") or ""
+        return results
 
     def save_managed_trade(self, env: str, state: dict) -> None:
         state.setdefault("first_reduce_done", False)
@@ -614,7 +685,36 @@ class SignalStore:
              state["contract"], state["direction"], state["status"],
              json.dumps(state, ensure_ascii=False)),
         )
+        self.connection.execute(
+            "INSERT OR IGNORE INTO managed_trade_message_aliases(env,chat_id,message_id,fingerprint) VALUES (?,?,?,?)",
+            (env, state["chat_id"], state["message_id"], state["fingerprint"]),
+        )
+        source = self.connection.execute(
+            "SELECT grouped_id FROM tg_messages WHERE chat_id=? AND message_id=?",
+            (state["chat_id"], state["message_id"]),
+        ).fetchone()
+        grouped_id = source["grouped_id"] if source else None
+        if grouped_id:
+            self.connection.execute(
+                "INSERT OR IGNORE INTO managed_trade_album_groups(env,chat_id,grouped_id,fingerprint) VALUES (?,?,?,?)",
+                (env, state["chat_id"], grouped_id, state["fingerprint"]),
+            )
+            self.connection.execute(
+                "INSERT OR IGNORE INTO managed_trade_message_aliases(env,chat_id,message_id,fingerprint) "
+                "SELECT ?,chat_id,message_id,? FROM tg_messages WHERE chat_id=? AND grouped_id=?",
+                (env, state["fingerprint"], state["chat_id"], grouped_id),
+            )
         self.connection.commit()
+
+    def managed_trade_for_message(self, env: str, chat_id: int, message_id: int) -> dict | None:
+        row = self.connection.execute(
+            "SELECT m.state FROM managed_trades m LEFT JOIN managed_trade_message_aliases a "
+            "ON a.env=m.env AND a.fingerprint=m.fingerprint "
+            "WHERE m.env=? AND m.chat_id=? AND (m.message_id=? OR a.message_id=?) "
+            "ORDER BY CASE WHEN m.message_id=? THEN 0 ELSE 1 END LIMIT 1",
+            (env, chat_id, message_id, message_id, message_id),
+        ).fetchone()
+        return json.loads(row["state"]) if row else None
 
     def claim_agent_message(self, env: str, chat_id: int, message_id: int) -> bool:
         if self.message_was_cleared(chat_id, message_id):

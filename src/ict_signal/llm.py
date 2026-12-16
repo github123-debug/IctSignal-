@@ -8,12 +8,12 @@ from typing import Any
 import httpx
 
 from .trading import TradeIntent
-from .trade_records import parse_entry_range
+from .trade_records import explicit_reentry, parse_entry_range
 from .agent_skill import MESSAGE_LIMIT, compact_context, load_channel_skill, skill_version
 
 SYSTEM_PROMPT = load_channel_skill()
 
-_ACTIONS = {"open", "add", "reduce", "close", "cancel", "move_stop", "ignore", "review",
+_ACTIONS = {"open", "reopen", "add", "reduce", "close", "cancel", "move_stop", "ignore", "review",
             "early_reduce", "partial_and_breakeven", "take_profit_step", "update_params", "close_all"}
 _FIELDS = {
     "is_trading", "action", "contract", "direction", "size", "price", "tp", "sl",
@@ -107,6 +107,9 @@ def _targets(context: dict[str, Any] | None) -> dict[str, set[int]]:
                     message_id = value.get(field)
                     if type(message_id) is int and message_id > 0:
                         ids.add(message_id)
+                aliases = value.get("alias_message_ids") or []
+                if isinstance(aliases, (list, tuple)):
+                    ids.update(message_id for message_id in aliases if type(message_id) is int and message_id > 0)
             for child in value.values():
                 visit(child)
         elif isinstance(value, (list, tuple)):
@@ -211,6 +214,8 @@ class LLMClient:
         action = (_optional_string(data, "action") or "ignore").lower()
         if action not in _ACTIONS:
             raise LLMError("Invalid trading action")
+        if action == "open" and explicit_reentry(raw):
+            action = "reopen"
         direction = _optional_string(data, "direction") or ""
         if direction not in {"", "long", "short"}:
             raise LLMError("Invalid direction")
@@ -232,9 +237,9 @@ class LLMClient:
         if action in {"early_reduce", "partial_and_breakeven"}:
             # Stage quantities are a local policy, never model-proposed percentages.
             action = "early_reduce"
-            ratio, percentages["reduce_pct"] = 0.8, 80.0
+            ratio, percentages["reduce_pct"] = 0.7, 70.0
             move_to_entry, move_sl_to = True, "BREAKEVEN"
-        if action == "open":
+        if action in {"open", "reopen"}:
             lower, upper = parse_entry_range(raw)
             if lower is not None and upper is not None:
                 if lower <= 0 or not math.isfinite(lower) or not math.isfinite(upper):
@@ -259,6 +264,9 @@ class LLMClient:
         issues: list[str] = []
         if context and context.get("reply_to_message_id") and action == "open":
             issues.append("A reply cannot reopen the original signal")
+        reentry_confirmed = action == "reopen" and explicit_reentry(raw)
+        if action == "reopen" and not reentry_confirmed:
+            issues.append("Re-entry requires an explicit affirmative instruction in the current message")
         if fingerprint is not None and fingerprint not in allowed:
             issues.append("Target fingerprint was not supplied in context")
             fingerprint = None
@@ -266,6 +274,22 @@ class LLMClient:
         if message_id is not None and (fingerprint is None or message_id not in allowed.get(fingerprint, set())):
             issues.append("Target message ID does not identify the supplied trade")
             message_id = None
+        reply_target = (context or {}).get("reply_target_fingerprint")
+        if reply_target and action not in {"ignore", "review", "open"} and fingerprint != reply_target:
+            issues.append("Reply must target the trade identified by its reply chain")
+        if action == "reopen" and re.search(r"回到|回落到|反弹到|反彈到|回归|回歸", raw):
+            if numbers["entry_min"] is None and numbers["price"] is None:
+                original_range = re.search(
+                    r"(?:回到|回归|回歸)\s*(?:原(?:来|先)?(?:的)?(?:入场|进场|進場)?|入场|进场|進場)?区间",
+                    raw,
+                )
+                target = next((row for row in (context or {}).get("managed_trades", [])
+                               if row.get("fingerprint") == fingerprint), {})
+                if original_range and target.get("entry_min") is not None and target.get("entry_max") is not None:
+                    numbers.update(entry_min=target["entry_min"], entry_max=target["entry_max"])
+                else:
+                    issues.append("Conditional re-entry requires a confirmed entry price or range")
+            order_type = "limit"
         if is_trading and action not in {"ignore", "review"}:
             if not contract:
                 issues.append("Contract is missing")
@@ -282,7 +306,7 @@ class LLMClient:
         lower, upper = numbers['entry_min'], numbers['entry_max']
         if (lower is None) != (upper is None) or (lower is not None and lower > upper):
             raise LLMError('Entry range must have ordered lower and upper bounds')
-        if is_trading and action == "open" and lower is not None:
+        if is_trading and action in {"open", "reopen"} and lower is not None:
             # Use one limit at the stated price or the range midpoint.
             numbers["price"] = (lower + upper) / 2
             if order_type is None:
@@ -302,4 +326,6 @@ class LLMClient:
             target_fingerprint=fingerprint, target_message_id=message_id,
             requires_review=review, reason=reason, **numbers, **percentages,
             tp_level_reached=level, close_ratio=ratio, move_sl_to=move_sl_to,
+            reentry_confirmed=reentry_confirmed,
+            reply_target_fingerprint=reply_target,
         )
