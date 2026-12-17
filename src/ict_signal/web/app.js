@@ -195,12 +195,21 @@ function tgMessageCard(message) {
   const media = message.media_type
     ? `<span class="tg-media-badge">${escapeHTML(String(message.media_type).toUpperCase())}${message.media_name ? ` · ${escapeHTML(message.media_name)}` : ""}</span>`
     : "";
+  const mediaKind = String(message.media_type || "").toLowerCase();
+  const imageMedia = new Set(["photo", "sticker", "gif"]);
+  const mediaPreview = message.media_url
+    ? imageMedia.has(mediaKind)
+      ? `<a class="tg-media-preview" href="${escapeHTML(message.media_url)}" target="_blank" rel="noopener"><img src="${escapeHTML(message.media_url)}" alt="Telegram ${escapeHTML(mediaKind)}" loading="lazy"></a>`
+      : `<a class="tg-media-link" href="${escapeHTML(message.media_url)}" target="_blank" rel="noopener">打开${escapeHTML(mediaKind || "媒体")}文件</a>`
+    : "";
   const reply = message.reply_to
     ? `<span class="tg-reply">回复 #${escapeHTML(message.reply_to)}</span>`
     : "";
   const text = message.text
     ? `<p class="tg-text">${escapeHTML(message.text)}</p>`
-    : `<p class="tg-text tg-text-muted">（无文本内容）</p>`;
+    : message.media_type
+      ? `<p class="tg-text tg-text-muted">（${escapeHTML(mediaKind || "媒体")}消息未提供文字说明，内容请查看附件）</p>`
+      : `<p class="tg-text tg-text-muted">（无文本内容）</p>`;
   return `<article class="tg-message${message.is_outgoing ? " is-outgoing" : ""}">
     <div class="tg-message-meta">
       <strong>${escapeHTML(message.sender_name || "匿名")}</strong>
@@ -209,6 +218,7 @@ function tgMessageCard(message) {
       ${reply}
     </div>
     ${media}
+    ${mediaPreview}
     ${text}
   </article>`;
 }

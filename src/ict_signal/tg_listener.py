@@ -24,6 +24,7 @@ STATE_CONNECTED = "connected"
 STATE_UNAUTHORIZED = "unauthorized"
 STATE_ERROR = "error"
 STATE_STOPPED = "stopped"
+IMAGE_MEDIA_TYPES = frozenset({"photo", "sticker", "gif"})
 
 
 class SessionUnauthorized(RuntimeError):
@@ -199,6 +200,7 @@ class TelegramGroupListener:
         self._chat_id: int | None = None
         self._chat_title = ""
         self._started_at: datetime | None = None
+        self._media_lock = asyncio.Lock()
 
     def set_message_handler(self, handler: Callable[[dict[str, Any]], Any]) -> None:
         self._message_handler = handler
@@ -206,6 +208,75 @@ class TelegramGroupListener:
     # ------------------------------------------------------------------ paths
     def session_path(self) -> Path:
         return session_file(self.settings, self.workspace)
+
+    def media_directory(self) -> Path:
+        """Return the private cache directory for Telegram media previews."""
+        database = self.settings.database_path
+        if not database.is_absolute():
+            database = self.workspace / database
+        return database.parent / "tg_media"
+
+    def media_file(self, chat_id: int, message_id: int) -> Path | None:
+        directory = self.media_directory()
+        stem = f"{int(chat_id)}_{int(message_id)}"
+        if not directory.exists():
+            return None
+        plain = directory / stem
+        if plain.is_file():
+            return plain
+        for path in directory.glob(f"{stem}.*"):
+            if path.is_file():
+                return path
+        return None
+
+    async def _cache_media(self, message: Any, chat_id: int, message_id: int) -> Path | None:
+        """Cache a Telegram attachment so the dashboard can display it later."""
+        if _media_type(message) not in IMAGE_MEDIA_TYPES:
+            return None
+        existing = self.media_file(chat_id, message_id)
+        if existing is not None:
+            return existing
+        downloader = getattr(message, "download_media", None)
+        if not callable(downloader):
+            return None
+        directory = self.media_directory()
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            media_kind = _media_type(message)
+            extension = {"photo": ".jpg", "sticker": ".webp", "gif": ".gif"}.get(media_kind, "")
+            target = directory / f"{int(chat_id)}_{int(message_id)}{extension}"
+            result = await downloader(file=str(target))
+        except Exception:
+            LOGGER.debug("Could not cache Telegram media %s/%s", chat_id, message_id, exc_info=True)
+            return None
+        if result:
+            path = Path(str(result))
+            if path.is_file() and path.parent.resolve() == directory.resolve():
+                return path
+        return self.media_file(chat_id, message_id)
+
+    async def ensure_media(self, chat_id: int, message_id: int) -> Path | None:
+        """Fetch and cache a media attachment on demand for an older message."""
+        existing = self.media_file(chat_id, message_id)
+        if existing is not None:
+            return existing
+        client = self._client
+        if client is None:
+            return None
+        async with self._media_lock:
+            existing = self.media_file(chat_id, message_id)
+            if existing is not None:
+                return existing
+            try:
+                message = await client.get_messages(chat_id, ids=int(message_id))
+            except Exception:
+                LOGGER.debug("Could not fetch Telegram media %s/%s", chat_id, message_id, exc_info=True)
+                return None
+            if isinstance(message, (list, tuple)):
+                message = message[0] if message else None
+            if message is None or _media_type(message) not in IMAGE_MEDIA_TYPES:
+                return None
+            return await self._cache_media(message, chat_id, message_id)
 
     @property
     def configured(self) -> bool:
@@ -496,6 +567,8 @@ class TelegramGroupListener:
         data = normalize_message(message, chat_id, sender)
         if data is None:
             return
+        if data.get("media_type"):
+            await self._cache_media(message, chat_id, int(data["message_id"]))
         self.store.insert_tg_message(data)
         from .trade_records import record_channel_signal
         record_channel_signal(
@@ -518,6 +591,8 @@ class TelegramGroupListener:
             data = normalize_message(event.message, event.chat_id, sender)
             if data is None:
                 return
+            if data.get("media_type"):
+                await self._cache_media(event.message, event.chat_id, int(data["message_id"]))
             await self._cache_reply_target(event.chat_id, data.get("reply_to_message_id"))
             stored = self.store.insert_tg_message(data)
             from .trade_records import record_channel_signal
@@ -549,6 +624,8 @@ class TelegramGroupListener:
             data = normalize_message(event.message, event.chat_id, sender)
             if data is None:
                 return
+            if data.get("media_type"):
+                await self._cache_media(event.message, event.chat_id, int(data["message_id"]))
             await self._cache_reply_target(event.chat_id, data.get("reply_to_message_id"))
             stored = self.store.update_tg_message(data)
             if (stored and data.get("reply_to_message_id") and self._message_handler is not None

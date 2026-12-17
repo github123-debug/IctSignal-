@@ -191,6 +191,9 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .tg-message-meta time { margin-left: auto; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
 .tg-reply { color: var(--blue); }
 .tg-media-badge { display: inline-block; margin-top: 7px; padding: 2px 6px; border-radius: 3px; background: var(--blue-soft); color: var(--blue); font-size: 9px; font-weight: 650; }
+.tg-media-preview { display: block; width: min(100%, 520px); margin-top: 9px; }
+.tg-media-preview img { display: block; max-width: 100%; max-height: 520px; border: 1px solid var(--line); border-radius: 4px; object-fit: contain; background: #f6f7f9; }
+.tg-media-link { display: inline-block; margin-top: 9px; color: var(--blue); font-size: 12px; }
 .tg-text { margin: 7px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.65; }
 .tg-text-muted { color: var(--ink-faint); }
 .tg-more { display: flex; justify-content: center; margin-top: 12px; }

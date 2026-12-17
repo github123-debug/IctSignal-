@@ -5,6 +5,7 @@ import hashlib
 import inspect
 import json
 import logging
+import mimetypes
 import sqlite3
 import time
 from contextlib import asynccontextmanager
@@ -241,12 +242,23 @@ class DashboardData:
                 "text": row["text"],
                 "media_type": row["media_type"],
                 "media_name": row["media_name"],
+                "media_url": (
+                    f"/api/tg/media/{int(row['chat_id'])}/{int(row['message_id'])}"
+                    if row["media_type"] in {"photo", "sticker", "gif"} else None
+                ),
                 "reply_to": row["reply_to_message_id"],
                 "edited_at": _ts_iso(row["edited_ts"]),
                 "is_outgoing": bool(row["is_outgoing"]),
             }
             for row in rows
         ]
+
+    async def tg_media_file(self, chat_id: int, message_id: int) -> Path | None:
+        """Return a cached Telegram attachment, fetching it when the listener is live."""
+        listener = self.listener
+        if listener is None:
+            return None
+        return await listener.ensure_media(int(chat_id), int(message_id))
 
 def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
     root = (workspace or Path.cwd()).resolve()
@@ -341,6 +353,14 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
     ) -> list[dict[str, Any]]:
         chat_id = data.tg_status().get("chat_id")
         return await asyncio.to_thread(data.tg_messages, limit, before_id, chat_id)
+
+    @app.get("/api/tg/media/{chat_id}/{message_id}")
+    async def tg_media(chat_id: int, message_id: int) -> FileResponse:
+        path = await data.tg_media_file(chat_id, message_id)
+        if path is None or not path.is_file():
+            raise HTTPException(status_code=404, detail="Telegram media is unavailable")
+        media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        return FileResponse(path, media_type=media_type)
 
     @app.post("/api/tg/listener/{action}")
     async def tg_listener_action(action: str) -> dict[str, Any]:
