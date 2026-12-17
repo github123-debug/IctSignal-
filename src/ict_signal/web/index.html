@@ -135,14 +135,14 @@
               </div>
             </section>
             <section class="trade-tab-panel" id="tradePanelHistory" role="tabpanel" aria-labelledby="tradeTabHistory" data-trade-panel="history">
-              <div class="section-heading history-heading"><div><span class="eyebrow">CHANNEL COPY TRADING</span><h2>历史成交与盈亏</h2></div><div class="history-actions"><button class="icon-button btn btn-icon btn-outline-secondary" id="tradeHistorySync" type="button" title="同步交易所历史" aria-label="同步交易所历史"><i data-lucide="refresh-cw"></i></button><button class="icon-button btn btn-icon btn-outline-secondary" id="tradeHistoryExport" type="button" title="导出当前筛选 CSV" aria-label="导出当前筛选 CSV"><i data-lucide="download"></i></button></div></div>
-              <div class="maintenance-status history-sync-status" id="tradeHistoryStatus" aria-live="polite">配置只读 Gate Key 后可同步；历史数据按账户及模拟/实盘隔离。</div>
+              <div class="section-heading history-heading"><div><span class="eyebrow">CHANNEL COPY TRADING</span><h2>历史成交与盈亏</h2></div><div class="history-actions"><button class="icon-button btn btn-icon btn-outline-secondary" id="tradeHistorySync" type="button" title="刷新官方历史" aria-label="刷新官方历史"><i data-lucide="refresh-cw"></i></button><button class="icon-button btn btn-icon btn-outline-secondary" id="tradeHistoryExport" type="button" title="导出当前筛选 CSV" aria-label="导出当前筛选 CSV"><i data-lucide="download"></i></button></div></div>
+              <div class="maintenance-status history-sync-status" id="tradeHistoryStatus" aria-live="polite">配置只读 Gate Key 后直接读取官方历史；数据按账户及模拟/实盘隔离。</div>
               <div class="history-filters">
                 <label><span>开始日期</span><input class="form-control form-control-sm" id="tradeHistoryStart" type="date"></label>
                 <label><span>结束日期</span><input class="form-control form-control-sm" id="tradeHistoryEnd" type="date"></label>
                 <label><span>合约</span><input class="form-control form-control-sm" id="tradeHistoryContract" type="search" placeholder="全部合约" maxlength="40"></label>
                 <label><span>持仓方向</span><select class="form-select form-select-sm" id="tradeHistoryDirection"><option value="">全部</option><option value="long">做多</option><option value="short">做空</option></select></label>
-                <label><span>动作</span><select class="form-select form-select-sm" id="tradeHistoryAction"><option value="">全部</option><option value="open">开仓</option><option value="add">加仓</option><option value="reduce">减仓</option><option value="external">外部/未归属</option></select></label>
+                <label><span>动作</span><select class="form-select form-select-sm" id="tradeHistoryAction"><option value="">全部</option><option value="open">开仓</option><option value="add">加仓</option><option value="reduce">减仓</option><option value="close">平仓</option><option value="external">外部/未归属</option></select></label>
                 <label><span>状态</span><select class="form-select form-select-sm" id="tradeHistoryFilterStatus"><option value="">全部</option><option value="verified">已核实</option><option value="fee_pending">费用待补齐</option><option value="pnl_pending">盈亏待补齐</option><option value="review">待核对</option></select></label>
                 <button class="command-button btn btn-outline-secondary" id="tradeHistoryApply" type="button"><i data-lucide="list-filter"></i><span>筛选</span></button>
               </div>

@@ -441,7 +441,7 @@ function attributableUnrealizedPnl() {
 }
 
 function historyStatusText(status) {
-  const labels = { verified: "已核实", fee_pending: "费用待补齐", pnl_pending: "盈亏待补齐", review: "待核对", syncing: "同步中", partial: "部分同步", complete: "同步完成", error: "同步失败", never: "尚未同步", uninitialized: "尚未绑定账户" };
+  const labels = { verified: "已核实", fee_pending: "费用待补齐", pnl_pending: "盈亏待补齐", review: "待核对", live: "官方实时", partial: "官方历史不完整", syncing: "读取中", complete: "官方实时", error: "读取失败", never: "尚未读取", uninitialized: "未配置账户" };
   return labels[status] || status || "未知";
 }
 
@@ -461,9 +461,9 @@ function renderTradeHistory(summary, pageData) {
   renderHistoryChart(summary);
   $("#tradeHistoryPrincipal").value = summary?.principal || "";
   const sync = summary?.sync || appState.tradeHistoryStatus?.sync || {};
-  const lastSync = sync.synced_at ? ` · 最近同步 ${formatTime(sync.synced_at)}` : "";
+  const lastSync = sync.synced_at ? ` · 读取时间 ${formatTime(sync.synced_at)}` : "";
   const error = sync.error ? ` · ${escapeHTML(sync.error)}` : "";
-  $("#tradeHistoryStatus").textContent = `${historyStatusText(sync.status)} · 已核实 ${summary?.verified_count || 0} 笔 · 待补齐 ${summary?.incomplete_count || 0} 笔${lastSync}${error}`;
+  $("#tradeHistoryStatus").textContent = `Gate 官方接口${sync.status === "partial" ? "部分返回" : "实时读取"} · 已核实 ${summary?.verified_count || 0} 笔 · 待补齐 ${summary?.incomplete_count || 0} 笔${lastSync}${error}`;
   const rows = pageData?.items || [];
   const head = $("#tradeHistoryHead");
   if (appState.tradeHistoryKind === "funding") {
@@ -472,7 +472,7 @@ function renderTradeHistory(summary, pageData) {
   } else {
     head.innerHTML = "<tr><th>成交时间</th><th>来源消息</th><th>合约</th><th>持仓方向</th><th>动作</th><th>张数</th><th>价格</th><th>交易盈亏</th><th>手续费</th><th>核对</th></tr>";
     const actionLabels = { open: "开仓", add: "加仓", reduce: "减仓", close: "平仓", external: "外部/未归属" };
-    $("#tradeHistoryBody").innerHTML = rows.map((row) => `<tr data-history-trade="${escapeHTML(row.trade_id)}"><td>${formatTime(new Date(Number(row.event_ts) * 1000).toISOString(), true)}</td><td>${row.message_id ? `#${escapeHTML(row.message_id)}` : "--"}</td><td>${escapeHTML(row.contract)}</td><td>${row.direction === "long" ? "多" : row.direction === "short" ? "空" : "--"}</td><td>${actionLabels[row.action] || escapeHTML(row.action)}</td><td>${escapeHTML(row.signed_size)}</td><td>${fmtMoney(row.price)}</td><td class="${Number(row.realized_pnl) >= 0 ? "positive" : "negative"}">${fmtMoney(row.realized_pnl)}</td><td class="negative">${fmtMoney(row.fee)}</td><td><button class="history-status-button" type="button" data-history-detail="${escapeHTML(row.trade_id)}">${historyStatusText(row.status)}</button></td></tr>`).join("");
+    $("#tradeHistoryBody").innerHTML = rows.map((row) => `<tr data-history-trade="${escapeHTML(row.trade_id)}"><td>${formatTime(new Date(Number(row.event_ts) * 1000).toISOString(), true)}</td><td>${row.message_id ? `#${escapeHTML(row.message_id)}` : "--"}</td><td>${escapeHTML(row.contract)}</td><td>${row.direction === "long" ? "多" : row.direction === "short" ? "空" : "--"}</td><td>${actionLabels[row.action] || escapeHTML(row.action)}</td><td>${escapeHTML(row.signed_size)}</td><td>${fmtMoney(row.price)}</td><td class="${Number(row.realized_pnl) >= 0 ? "positive" : "negative"}">${fmtMoney(row.realized_pnl)}</td><td class="negative">${fmtMoney(row.fee)}</td><td><button class="history-status-button" type="button" data-history-detail="${escapeHTML(row.trade_id)}" data-history-event-ts="${escapeHTML(row.event_ts)}">${historyStatusText(row.status)}</button></td></tr>`).join("");
   }
   const empty = rows.length === 0;
   $("#tradeHistoryEmpty").classList.toggle("is-hidden", !empty);
@@ -491,17 +491,12 @@ async function loadTradeHistory() {
   params.set("page_size", String(appState.tradeHistoryPageSize));
   params.set("kind", appState.tradeHistoryKind);
   try {
-    const summaryParams = historyParams();
-    const [page, summary, status] = await Promise.all([
-      api(`/api/trade/history?${params}`),
-      api(`/api/trade/history/summary?${summaryParams}`),
-      api("/api/trade/history/status"),
-    ]);
+    const page = await api(`/api/trade/history?${params}`);
     appState.tradeHistory = page.items || [];
     appState.tradeHistoryTotal = page.total || 0;
-    appState.tradeHistorySummary = summary;
-    appState.tradeHistoryStatus = status;
-    renderTradeHistory(summary, page);
+    appState.tradeHistorySummary = page.summary || null;
+    appState.tradeHistoryStatus = { sync: page.summary?.sync || { status: "live" }, account_scope: page.summary?.account_scope };
+    renderTradeHistory(page.summary || {}, page);
   } catch (error) {
     $("#tradeHistoryStatus").textContent = `读取历史失败 · ${error.message}`;
   } finally {
@@ -509,18 +504,12 @@ async function loadTradeHistory() {
   }
 }
 
-async function syncTradeHistory() {
+async function refreshTradeHistory() {
   const button = $("#tradeHistorySync");
   button.disabled = true;
   try {
-    await api("/api/trade/history/sync", { method: "POST", body: "{}" });
-    toast("历史同步已启动");
-    const poll = async () => {
-      await loadTradeHistory();
-      const state = appState.tradeHistoryStatus?.sync?.status;
-      if (state === "syncing") setTimeout(poll, 2000);
-    };
-    await poll();
+    await loadTradeHistory();
+    toast("已刷新 Gate 官方历史");
   } catch (error) {
     toast(error.message, true);
   } finally {
@@ -537,9 +526,10 @@ async function saveTradeHistoryPrincipal() {
   } catch (error) { toast(error.message, true); }
 }
 
-async function showTradeHistoryDetail(tradeId) {
+async function showTradeHistoryDetail(tradeId, eventTs = "") {
   try {
-    const detail = await api(`/api/trade/history/detail/${encodeURIComponent(tradeId)}`);
+    const query = eventTs ? `?event_ts=${encodeURIComponent(eventTs)}` : "";
+    const detail = await api(`/api/trade/history/detail/${encodeURIComponent(tradeId)}${query}`);
     const source = detail.exchange_data || {};
     $("#tradeHistoryDetailBody").innerHTML = `<dl class="history-detail-grid"><dt>成交编号</dt><dd>${escapeHTML(detail.trade_id)}</dd><dt>委托编号</dt><dd>${escapeHTML(detail.order_id)}</dd><dt>时间</dt><dd>${formatTime(new Date(Number(detail.event_ts) * 1000).toISOString(), true)}</dd><dt>合约</dt><dd>${escapeHTML(detail.contract)}</dd><dt>来源频道消息</dt><dd>${detail.message_id ? `#${escapeHTML(detail.message_id)} · ${escapeHTML(detail.source_message || "原始消息已清理")}` : "待核对"}</dd><dt>委托成交数量</dt><dd>${escapeHTML(detail.signed_size)}</dd><dt>成交价格</dt><dd>${fmtMoney(detail.price)}</dd><dt>交易盈亏</dt><dd>${fmtMoney(detail.realized_pnl)}</dd><dt>手续费</dt><dd>${fmtMoney(detail.fee)}</dd><dt>状态</dt><dd>${historyStatusText(detail.status)}</dd><dt>Gate 返回记录</dt><dd><code>${escapeHTML(JSON.stringify(source))}</code></dd></dl>`;
     $("#tradeHistoryDetail").showModal();
@@ -1324,7 +1314,7 @@ function initEvents() {
   window.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMobileNavigation(); });
   $$('[data-trade-tab]').forEach((button) => button.addEventListener("click", () => switchTradeTab(button.dataset.tradeTab)));
   $("#tradeHistoryApply").addEventListener("click", () => { appState.tradeHistoryPage = 1; loadTradeHistory(); });
-  $("#tradeHistorySync").addEventListener("click", syncTradeHistory);
+  $("#tradeHistorySync").addEventListener("click", refreshTradeHistory);
   $("#tradeHistorySavePrincipal").addEventListener("click", saveTradeHistoryPrincipal);
   $("#tradeHistoryExport").addEventListener("click", () => {
     const params = historyParams();
@@ -1367,7 +1357,7 @@ function initEvents() {
   }));
   $("#tradeHistoryBody").addEventListener("click", (event) => {
     const button = event.target.closest("[data-history-detail]");
-    if (button) showTradeHistoryDetail(button.dataset.historyDetail);
+    if (button) showTradeHistoryDetail(button.dataset.historyDetail, button.dataset.historyEventTs);
   });
   $("#tradeRecordsBody").addEventListener("click", (event) => {
     const review = event.target.closest("[data-review-fingerprint]");

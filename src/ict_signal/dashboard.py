@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
 import json
 import logging
@@ -26,7 +25,7 @@ from .trading import GateFuturesClient, TradingError, contract_name, symbol_name
 from .managed_execution import ManagedTradeExecutor
 from .llm import LLMClient
 from .autotrade import MessageTrader
-from .trade_history import csv_content, history_summary, sync_history
+from .trade_history import csv_content, fetch_history, history_summary
 from .maintenance import (
     MaintenanceError, REVIEW_CONFIRMATION, check_managed_review, clear_history,
     pending_managed_reviews, pending_trade_warnings, reset_database, resolve_managed_review,
@@ -58,8 +57,6 @@ class DashboardData:
         self.trade_client: GateFuturesClient | None = None
         self.trader: MessageTrader | None = None
         self._maintenance_lock = asyncio.Lock()
-        self._history_sync_busy = False
-        self._history_sync_task: asyncio.Task | None = None
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database, timeout=5)
@@ -298,15 +295,6 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         try:
             yield
         finally:
-            if data._history_sync_task is not None and not data._history_sync_task.done():
-                data._history_sync_task.cancel()
-                await asyncio.gather(data._history_sync_task, return_exceptions=True)
-                scope = None
-                if settings.trading_api_key:
-                    fingerprint = hashlib.sha256(settings.trading_api_key.encode("utf-8")).hexdigest()
-                    scope = store.history_scope_for_key(settings.trading_env, fingerprint)
-                if scope:
-                    store.save_trade_history_sync_state(scope, status="interrupted", error="监控台关闭时同步未完成")
             try:
                 await listener.stop()
             except Exception:  # noqa: BLE001
@@ -446,8 +434,6 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
             status = _maintenance_status()
             if action == 'clear-history' and (settings.trading_enabled or settings.auto_trade_enabled):
                 raise HTTPException(status_code=409, detail='请先关闭交易和自动跟单开关并重启监控台')
-            if data._history_sync_busy:
-                raise HTTPException(status_code=409, detail='历史同步正在进行，完成后再执行数据维护')
             if data.store is None:
                 raise HTTPException(status_code=503, detail='数据库尚未初始化')
             if action == 'clear-history' and not status['can_clear']:
@@ -753,17 +739,11 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
             )
         return {"ok": True, "id": record_id}
 
-    def _history_scope() -> str | None:
-        if data.store is None or not settings.trading_api_key:
-            return None
-        fingerprint = hashlib.sha256(settings.trading_api_key.encode("utf-8")).hexdigest()
-        return data.store.history_scope_for_key(settings.trading_env, fingerprint)
-
     def _history_dates(start_date: str | None, end_date: str | None) -> tuple[int, int]:
         tz = timezone(timedelta(hours=8))
         today = datetime.now(tz).date()
         try:
-            first = datetime.fromisoformat(start_date).date() if start_date else today - timedelta(days=29)
+            first = datetime.fromisoformat(start_date).date() if start_date else today - timedelta(days=179)
             last = datetime.fromisoformat(end_date).date() if end_date else today
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="日期格式需为 YYYY-MM-DD") from exc
@@ -772,14 +752,65 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         return (int(datetime.combine(first, datetime.min.time(), tzinfo=tz).timestamp()),
                 int(datetime.combine(last + timedelta(days=1), datetime.min.time(), tzinfo=tz).timestamp()))
 
-    def _history_payload(start_ts: int, end_ts: int, contract: str, direction: str,
-                         action: str, status: str) -> tuple[list, list, dict]:
-        scope = _history_scope()
-        if data.store is None or not scope:
-            return [], [], {"status": "uninitialized", "principal": None}
-        executions, cashflows = data.store.trade_history_all(
-            scope, start_ts=start_ts, end_ts=end_ts, contract=contract, direction=direction,
-            action=action, status=status,
+    async def _live_account_scope(client: GateFuturesClient) -> str:
+        try:
+            account = await client.get_account()
+        except TradingError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - normalize unexpected client failures
+            raise HTTPException(status_code=502, detail=f"读取 Gate 账户失败：{type(exc).__name__}") from exc
+        user_id = account.get("user") if isinstance(account, dict) else None
+        if user_id in (None, ""):
+            raise HTTPException(status_code=502, detail="Gate 未返回账户标识，无法读取历史盈亏")
+        return f"{settings.trading_exchange}:{settings.trading_env}:{user_id}"
+
+    def _filter_history_rows(
+        executions: list[dict], cashflows: list[dict], *, contract: str, direction: str,
+        action: str, status: str,
+    ) -> tuple[list[dict], list[dict]]:
+        def matches(row: dict, *, include_action: bool = True) -> bool:
+            if contract and row.get("contract") != contract:
+                return False
+            if direction and row.get("direction") != direction:
+                return False
+            if status and row.get("status") != status:
+                return False
+            if include_action and action and row.get("action") != action:
+                return False
+            return True
+
+        filtered_executions = [row for row in executions if matches(row)]
+        # Funding/fee rows have no execution action. Match the existing API's
+        # behaviour: an action filter limits the table to executions only.
+        filtered_cashflows = [] if action else [
+            row for row in cashflows
+            if matches(row, include_action=False) and row.get("flow_type") == "fund"
+        ]
+        return filtered_executions, filtered_cashflows
+
+    async def _history_payload(start_ts: int, end_ts: int, contract: str, direction: str,
+                               action: str, status: str) -> tuple[list, list, dict]:
+        if data.store is None or data.trade_client is None:
+            return [], [], {"status": "uninitialized", "principal": None,
+                            "sync": {"status": "uninitialized"}}
+        client = data.trade_client
+        try:
+            scope = await _live_account_scope(client)
+            payload = await fetch_history(
+                client, data.store, env=settings.trading_scope,
+                start_ts=start_ts, end_ts=end_ts, account_scope=scope,
+            )
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001 - keep Gate failures actionable
+            LOGGER.warning("Live trade history request failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=502, detail=f"读取 Gate 历史失败：{type(exc).__name__}") from exc
+
+        executions, cashflows = _filter_history_rows(
+            payload["executions"], payload["cashflows"], contract=contract,
+            direction=direction, action=action, status=status,
         )
         settings_row = data.store.trade_history_settings(scope)
         principal = None
@@ -788,67 +819,54 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         except (InvalidOperation, TypeError):
             principal = None
         summary = history_summary(executions, cashflows, principal)
-        summary["sync"] = data.store.trade_history_sync_state(scope)
+        summary["sync"] = {
+            "status": "live" if payload["complete"] else "partial",
+            "covered_from": payload["covered_from"], "covered_to": payload["covered_to"],
+            "synced_at": datetime.now(UTC).isoformat(), "error": None,
+        }
         summary["account_scope"] = scope
         return executions, cashflows, summary
 
     @app.get("/api/trade/history/status")
     async def trade_history_status() -> dict[str, Any]:
-        scope = _history_scope()
-        if not scope or data.store is None:
-            return {"configured": bool(settings.trading_api_key and settings.trading_api_secret),
-                    "account_scope": None, "sync": {"status": "never"}, "settings": {"principal": None}}
+        if data.store is None or data.trade_client is None:
+            return {"configured": False, "account_scope": None,
+                    "sync": {"status": "uninitialized"}, "settings": {"principal": None}}
+        try:
+            scope = await _live_account_scope(data.trade_client)
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
         return {"configured": True, "account_scope": scope,
-                "sync": data.store.trade_history_sync_state(scope),
+                "sync": {"status": "live"},
                 "settings": data.store.trade_history_settings(scope)}
 
     @app.post("/api/trade/history/sync")
     async def trade_history_sync(request: Request) -> dict[str, Any]:
         _require_local_maintenance(request)
-        if data.store is None:
-            raise HTTPException(status_code=503, detail="数据库尚未初始化")
         client = _require_trade_client()
-        if data._history_sync_busy:
-            raise HTTPException(status_code=409, detail="历史同步正在进行")
-        data._history_sync_busy = True
         try:
-            account = await client.get_account()
-            user_id = account.get("user") if isinstance(account, dict) else None
-            if user_id in (None, ""):
-                raise HTTPException(status_code=502, detail="交易所未返回稳定账户标识，无法安全归档历史")
-            scope = f"{settings.trading_exchange}:{settings.trading_env}:{user_id}"
-            fingerprint = hashlib.sha256(settings.trading_api_key.encode("utf-8")).hexdigest()
-            data.store.bind_history_key(settings.trading_env, fingerprint, scope)
-            data.store.save_trade_history_sync_state(scope, status="syncing", error=None)
+            scope = await _live_account_scope(client)
+            start_ts, end_ts = _history_dates(None, None)
+            payload = await fetch_history(
+                client, data.store, env=settings.trading_scope,
+                start_ts=start_ts, end_ts=end_ts, account_scope=scope,
+            )
         except TradingError as exc:
-            data._history_sync_busy = False
             raise _trade_error(exc) from exc
-        except Exception:
-            data._history_sync_busy = False
-            raise
-
-        async def run_sync() -> None:
-            try:
-                async with data._maintenance_lock:
-                    await sync_history(data.store, client, env=settings.trading_scope, account_scope=scope)
-            except Exception as exc:
-                LOGGER.warning("Trade history synchronization failed: %s", type(exc).__name__)
-                if data.store:
-                    data.store.save_trade_history_sync_state(
-                        scope, status="error", error=f"{type(exc).__name__}: {exc}"
-                    )
-            finally:
-                data._history_sync_busy = False
-
-        data._history_sync_task = asyncio.create_task(run_sync())
-        return {"status": "syncing", "account_scope": scope}
+        return {"status": "live", "account_scope": scope,
+                "executions": len(payload["executions"]),
+                "cashflows": len(payload["cashflows"]),
+                "complete": payload["complete"]}
 
     @app.put("/api/trade/history/settings")
     async def trade_history_settings(request: Request, payload: dict = Body(...)) -> dict[str, Any]:
         _require_local_maintenance(request)
-        scope = _history_scope()
-        if not scope or data.store is None:
-            raise HTTPException(status_code=409, detail="请先同步交易历史并核实账户")
+        if data.store is None or data.trade_client is None:
+            raise HTTPException(status_code=409, detail="请先配置 Gate API Key/Secret")
+        try:
+            scope = await _live_account_scope(data.trade_client)
+        except TradingError as exc:
+            raise _trade_error(exc) from exc
         raw_principal = payload.get("principal")
         try:
             principal = Decimal(str(raw_principal)) if raw_principal not in (None, "") else None
@@ -875,16 +893,18 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
     ) -> dict[str, Any]:
         start_ts, end_ts = _history_dates(start_date, end_date)
-        scope = _history_scope()
-        if not scope or data.store is None:
-            return {"items": [], "total": 0, "page": page, "page_size": page_size}
-        if kind == "funding":
-            items,total=data.store.trade_cashflow_page(scope,start_ts=start_ts,end_ts=end_ts,
-                contract=contract,direction=direction,flow_type="fund",status=status,page=page,page_size=page_size)
-        else:
-            items,total=data.store.trade_history_page(scope,start_ts=start_ts,end_ts=end_ts,
-                contract=contract,direction=direction,action=action,status=status,page=page,page_size=page_size)
-        return {"items": items, "total": total, "page": page, "page_size": page_size}
+        executions, cashflows, summary = await _history_payload(
+            start_ts, end_ts, contract, direction, action, status,
+        )
+        rows = cashflows if kind == "funding" else executions
+        rows = sorted(rows, key=lambda row: (float(row.get("event_ts") or 0),
+                                             str(row.get("trade_id") or row.get("record_id") or "")),
+                      reverse=True)
+        total = len(rows)
+        offset = (page - 1) * page_size
+        items = rows[offset:offset + page_size]
+        return {"items": items, "total": total, "page": page, "page_size": page_size,
+                "summary": summary}
 
     @app.get("/api/trade/history/summary")
     async def trade_history_summary(
@@ -893,7 +913,7 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         action: str = Query("", pattern="^(|open|add|reduce|close|external)$"), status: str = Query("", max_length=32),
     ) -> dict[str, Any]:
         start_ts,end_ts=_history_dates(start_date,end_date)
-        return _history_payload(start_ts,end_ts,contract,direction,action,status)[2]
+        return (await _history_payload(start_ts, end_ts, contract, direction, action, status))[2]
 
     @app.get("/api/trade/history/export")
     async def trade_history_export(
@@ -902,22 +922,27 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         action: str = Query("", pattern="^(|open|add|reduce|close|external)$"), status: str = Query("", max_length=32),
     ) -> Response:
         start_ts,end_ts=_history_dates(start_date,end_date)
-        executions,cashflows,_=_history_payload(start_ts,end_ts,contract,direction,action,status)
+        executions, cashflows, _ = await _history_payload(
+            start_ts, end_ts, contract, direction, action, status,
+        )
         content=csv_content(executions,cashflows)
         return Response(content=content,media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": 'attachment; filename="channel-trade-history.csv"'})
 
     @app.get("/api/trade/history/detail/{trade_id}")
-    async def trade_history_detail(trade_id: str) -> dict[str, Any]:
-        scope=_history_scope()
-        if not scope or data.store is None:
-            raise HTTPException(status_code=404,detail="找不到成交记录")
-        row=data.store.connection.execute(
-            'SELECT * FROM trade_executions WHERE account_scope=? AND trade_id=?',(scope,trade_id),
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404,detail="找不到成交记录")
-        result=dict(row)
+    async def trade_history_detail(trade_id: str, event_ts: float | None = Query(None)) -> dict[str, Any]:
+        if data.store is None or data.trade_client is None:
+            raise HTTPException(status_code=404, detail="找不到成交记录")
+        if event_ts is None:
+            start_ts, end_ts = _history_dates(None, None)
+        else:
+            start_ts = max(0, int(event_ts) - 2 * 86400)
+            end_ts = int(event_ts) + 2 * 86400
+        executions, _, _ = await _history_payload(start_ts, end_ts, "", "", "", "")
+        result = next((row for row in executions if str(row.get("trade_id")) == str(trade_id)), None)
+        if result is None:
+            raise HTTPException(status_code=404, detail="找不到成交记录")
+        result = dict(result)
         result["source_message"] = None
         if result.get("chat_id") is not None and result.get("message_id") is not None:
             source = data.store.connection.execute(
@@ -927,7 +952,7 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
             if source:
                 result["source_message"] = source["raw_text"]
         try:
-            result["exchange_data"]=json.loads(result.pop("raw"))
+            result["exchange_data"] = json.loads(result.pop("raw"))
         except (TypeError,ValueError):
             result["exchange_data"]={}
         return result
