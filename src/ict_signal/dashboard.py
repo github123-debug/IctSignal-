@@ -506,6 +506,39 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
     def _trade_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=502, detail=str(exc))
 
+    def _validate_split_margin(account: dict, margin_mode: str | None) -> None:
+        if margin_mode is None:
+            return
+        if margin_mode not in ("cross", "isolated"):
+            raise HTTPException(status_code=400, detail="仓位保证金模式无效")
+        if not GateFuturesClient._account_uses_split_mode(account):
+            raise HTTPException(status_code=409, detail="当前账户持仓模式已变更，请刷新后重试")
+
+    async def _select_dual_position(client: GateFuturesClient, account: dict, contract: str,
+                                    direction: str, margin_mode: str | None) -> tuple[Decimal, dict]:
+        split = GateFuturesClient._account_uses_split_mode(account)
+        positions = await client.get_position(contract)
+        active = []
+        for row in positions if isinstance(positions, list) else [positions]:
+            if not isinstance(row, dict) or row.get("mode") != f"dual_{direction}":
+                continue
+            try:
+                quantity = abs(Decimal(str(row["size"])))
+                if not quantity.is_finite():
+                    raise ValueError
+            except (KeyError, InvalidOperation, TypeError, ValueError):
+                raise HTTPException(status_code=409, detail="无法确认选中仓位的数量")
+            if quantity == 0:
+                continue
+            mode = row.get("pos_margin_mode")
+            if split and mode not in ("cross", "isolated"):
+                raise HTTPException(status_code=409, detail="无法确认选中仓位的保证金模式")
+            if not split or margin_mode is None or mode == margin_mode:
+                active.append((quantity, {"pos_margin_mode": mode} if split else {}))
+        if len(active) != 1:
+            raise HTTPException(status_code=409, detail="无法唯一匹配选中的仓位，请刷新持仓后重试")
+        return active[0]
+
     def _audit(action: str, contract: str, payload: dict, order_id=None, status="success", message=None) -> None:
         if data.store is not None:
             data.store.record_trade_log(
@@ -568,7 +601,12 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
             size = float(payload.get("size", 0))
             reduce_only = bool(payload.get("reduce_only", False))
             close = bool(payload.get("close", False))
+            margin_mode = payload.get("pos_margin_mode")
+            if margin_mode is not None:
+                _validate_split_margin(await client.get_account(), margin_mode)
             if not reduce_only and not close:
+                if margin_mode == "isolated":
+                    raise ValueError("手动开仓和加仓使用全仓，请选择全仓仓位")
                 leverage = payload.get("leverage", settings.auto_trade_leverage)
                 if type(leverage) is not int or not 1 <= leverage <= settings.auto_trade_max_leverage:
                     raise ValueError("杠杆必须为本地上限内的正整数")
@@ -581,6 +619,7 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
                 reduce_only=reduce_only,
                 close=close,
                 text=payload.get("text", "t-ict"),
+                pos_margin_mode=margin_mode,
             )
         except TradingError as exc:
             raise _trade_error(exc) from exc
@@ -629,11 +668,38 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         client = _require_trade_client()
         name = contract_name(contract)
         try:
-            result = await client.close_position(
-                name,
-                size=payload.get("size"),
-                price=payload.get("price"),
-            )
+            account = await client.get_account()
+            _validate_split_margin(account, payload.get("pos_margin_mode"))
+            if GateFuturesClient._account_uses_dual_mode(account):
+                direction = str(payload.get("direction") or "").lower()
+                if direction not in {"long", "short"}:
+                    raise HTTPException(status_code=400, detail="双向持仓平仓必须指定 direction=long 或 short")
+                actual_size, margin_params = await _select_dual_position(
+                    client, account, name, direction, payload.get("pos_margin_mode"))
+                requested_size = payload.get("size")
+                if requested_size is None:
+                    result = await client.close_position(
+                        name, price=payload.get("price"),
+                        auto_size="close_long" if direction == "long" else "close_short",
+                        **margin_params,
+                    )
+                else:
+                    try:
+                        quantity = abs(Decimal(str(requested_size)))
+                    except (InvalidOperation, TypeError, ValueError):
+                        raise HTTPException(status_code=400, detail="平仓张数无效")
+                    if not quantity.is_finite() or quantity <= 0 or quantity > actual_size:
+                        raise HTTPException(status_code=400, detail="平仓张数超出该方向实时持仓")
+                    signed_size = -quantity if direction == "long" else quantity
+                    result = await client.close_position(
+                        name, size=float(signed_size), price=payload.get("price"), **margin_params,
+                    )
+            else:
+                result = await client.close_position(
+                    name,
+                    size=payload.get("size"),
+                    price=payload.get("price"),
+                )
         except TradingError as exc:
             raise _trade_error(exc) from exc
         _audit("close_position", name, payload)
@@ -664,13 +730,27 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         client = _require_trade_client()
         name = contract_name(str(payload.get("contract", "")))
         try:
+            size = float(payload.get("size", 0))
+            close = bool(payload.get("close", True))
+            account = await client.get_account()
+            _validate_split_margin(account, payload.get("pos_margin_mode"))
+            auto_size = payload.get("auto_size")
+            margin_params = {"pos_margin_mode": payload["pos_margin_mode"]} if "pos_margin_mode" in payload else {}
+            if GateFuturesClient._account_uses_dual_mode(account) and close:
+                if size == 0 and auto_size not in ("close_long", "close_short"):
+                    raise HTTPException(status_code=400, detail="双向持仓全平触发单必须指定持仓方向")
+                direction = "long" if (size < 0 or auto_size == "close_long") else "short"
+                _, margin_params = await _select_dual_position(
+                    client, account, name, direction, payload.get("pos_margin_mode"))
             result = await client.place_price_order(
                 name,
-                float(payload.get("size", 0)),
+                size,
                 float(payload.get("trigger_price", 0)),
                 int(payload.get("rule", 1)),
-                close=bool(payload.get("close", True)),
+                close=close,
                 order_price=payload.get("order_price", "0"),
+                auto_size=auto_size,
+                **margin_params,
             )
         except TradingError as exc:
             raise _trade_error(exc) from exc

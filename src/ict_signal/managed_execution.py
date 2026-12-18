@@ -10,10 +10,11 @@ from decimal import Decimal, ROUND_DOWN, ROUND_CEILING, InvalidOperation
 from typing import Any, Awaitable, Callable
 
 from .storage import SignalStore
-from .trading import TradeIntent, TradingError, contract_name, explain_trading_error
+from .trading import GateFuturesClient, TradeIntent, TradingError, contract_name, explain_trading_error
 
 
 _FP = re.compile(r"^tg:(-?\d+):(\d+)$")
+_DUAL_MODES = {"dual", "dual_plus"}
 
 
 def _num(value: Any, default: Decimal | None = None) -> Decimal | None:
@@ -83,6 +84,7 @@ class ManagedTradeExecutor:
         self.client = client
         self.env = str(getattr(settings, "trading_scope", getattr(settings, "trading_env", "demo")))
         self._lock = asyncio.Lock()
+        self._position_mode: str | None = None
 
     # -------------------------------------------------------------- utilities
     def _setting(self, name: str, default: Any) -> Any:
@@ -157,17 +159,20 @@ class ManagedTradeExecutor:
         return await target(*args, **kwargs)
 
     async def _price_order(
-        self, contract: str, size: int, trigger: Decimal, rule: int, close: bool = False
+        self, contract: str, size: int, trigger: Decimal, rule: int, close: bool = False,
+        auto_size: str | None = None,
     ) -> Any:
         method = getattr(self.client, "place_price_order")
+        kwargs: dict[str, Any] = {"close": close, "reduce_only": True}
+        if auto_size is not None:
+            kwargs["auto_size"] = auto_size
         try:
-            return await method(
-                contract, size, float(trigger), rule, close=close, reduce_only=True
-            )
+            return await method(contract, size, float(trigger), rule, **kwargs)
         except TypeError as exc:
             if "reduce_only" not in str(exc):
                 raise
-            return await method(contract, size, float(trigger), rule, close=close)
+            kwargs.pop("reduce_only", None)
+            return await method(contract, size, float(trigger), rule, **kwargs)
 
     def _state_for(self, fingerprint: str, intent: TradeIntent) -> dict:
         scope = self._scope(fingerprint, intent)
@@ -186,6 +191,7 @@ class ManagedTradeExecutor:
             "env": self.env,
             "exchange": str(getattr(self.settings, "trading_exchange", "gate")),
             "margin_mode": "cross",
+            "position_mode": self._position_mode,
             "contract": contract_name(intent.contract),
             "direction": intent.direction,
             "status": "pending",
@@ -286,7 +292,7 @@ class ManagedTradeExecutor:
                     self._save(state)
             elif not key and state.get("state") != "pending_reduce" and state.get("status") == "open":
                 orders = await self._client_call("get_orders", status="open", contract=state["contract"])
-                actual = _num(_position_value(await self._live_position(state["contract"]), "size"))
+                actual = _num(_position_value(await self._live_position(state["contract"], state["direction"]), "size"))
                 if isinstance(orders, list) and not orders and actual == _signed(state["direction"], previous):
                     self._clear_pending_reduce(state)
                     self._save(state)
@@ -301,7 +307,7 @@ class ManagedTradeExecutor:
         except TradingError as exc:
             if exc.label not in {"ORDER_NOT_FOUND", "ORDER_NOT_FOUND_ERROR"}:
                 raise
-            position = await self._live_position(state["contract"])
+            position = await self._live_position(state["contract"], state["direction"])
             actual = _num(_position_value(position, "size"))
             if actual is None:
                 state.update(status="unknown", state="unknown", error="减仓委托不存在且实时仓位不可用")
@@ -329,7 +335,7 @@ class ManagedTradeExecutor:
         age = self._pending_reduce_age(state, order)
         timeout = int(self._setting("auto_trade_reduce_timeout_seconds", 30))
         if active and filled == 0 and age < timeout:
-            position = await self._live_position(state["contract"])
+            position = await self._live_position(state["contract"], state["direction"])
             actual = _num(_position_value(position, "size"))
             signed_previous = _signed(state["direction"], previous)
             if actual is None or actual != signed_previous:
@@ -374,7 +380,7 @@ class ManagedTradeExecutor:
             self._save(state)
             return "unknown"
 
-        position = await self._live_position(state["contract"])
+        position = await self._live_position(state["contract"], state["direction"])
         if position is None:
             state.update(status="unknown", state="unknown", error="减仓委托已结束但无法读取实时持仓")
             self._save(state)
@@ -477,12 +483,16 @@ class ManagedTradeExecutor:
         if reply_id is not None:
             state["last_processed_reply_id"] = reply_id
         self._save(state)
-        call = (lambda: self._client_call("close_position", state["contract"])) if close else (
+        close_auto_size = ("close_long" if state["direction"] == "long" else "close_short") \
+            if close and state.get("position_mode") in _DUAL_MODES else None
+        call = (lambda: self._client_call("close_position", state["contract"], auto_size=close_auto_size)
+                if close_auto_size else self._client_call("close_position", state["contract"])) if close else (
             lambda: self._client_call("place_order", state["contract"], -_signed(state["direction"], size),
                                      price="0", tif="ioc", reduce_only=True, text="t-managed-reduce"))
         result, response = await self._operation(
             key, "close" if close else "reduce", state["contract"],
-            {"size": size, "target": state["fingerprint"], "stage": stage}, call,
+            {"size": size, "target": state["fingerprint"], "stage": stage,
+             "auto_size": close_auto_size}, call,
         )
         if result != "success":
             if result == "error":
@@ -603,12 +613,12 @@ class ManagedTradeExecutor:
             if stage > state["profit_level_requested"]:
                 break
             if state.get("profit_protection_stage"):
-                pos = await self._live_position(state["contract"])
+                pos = await self._live_position(state["contract"], state["direction"])
                 if not await self._sync_profit_protection(state, pos):
                     return {"status": state["status"], "state": state}
             if state.get(f"{name}_reduce_done"):
                 continue
-            position = await self._live_position(state["contract"])
+            position = await self._live_position(state["contract"], state["direction"])
             actual = _num(_position_value(position, "size"))
             if actual is None or actual == 0 or _direction_from_size(actual) != state["direction"]:
                 return self._review(state, "阶段减仓缺少有效的同方向实时持仓")
@@ -735,11 +745,9 @@ class ManagedTradeExecutor:
 
     async def _mode_ok(self) -> bool:
         getter = getattr(self.client, "get_account", None)
-        if getter is None:
-            return True
-        account = await getter()
-        mode = str(_row_value(account, "mode", "position_mode", default="single")).lower()
-        return not any(token in mode for token in ("dual", "hedge"))
+        account = await getter() if getter is not None else None
+        self._position_mode = GateFuturesClient._account_position_mode(account)
+        return self._position_mode is not None
 
     # --------------------------------------------------------------- execute
     async def execute(self, fingerprint: str, intent: TradeIntent) -> dict:
@@ -760,12 +768,16 @@ class ManagedTradeExecutor:
         )
         if self.env != current_scope:
             return {"status": "review", "reason": "环境不一致"}
+        action = str(intent.action).lower()
         try:
-            if not await self._mode_ok():
-                return {"status": "review", "reason": "双向持仓模式不支持托管执行"}
+            mode_ok = await self._mode_ok()
         except Exception as exc:
             return {"status": "review", "reason": f"无法确认持仓模式: {exc}"}
-        action = str(intent.action).lower()
+        replaces_entry = action == "update_params" and (intent.price is not None or intent.entry_min is not None)
+        if (action in {"open", "reopen", "add"} or replaces_entry) and self._position_mode != "dual_plus":
+            return {"status": "review", "reason": "频道入场和加仓要求全仓保证金及分仓持仓，请先在 Gate 确认并切换至分仓（dual_plus）"}
+        if not mode_ok:
+            return {"status": "review", "reason": "交易所持仓模式无法识别，托管执行已停止"}
         if intent.requires_review or intent.confidence < float(self._setting("auto_trade_min_confidence", 0.9)):
             return {"status": "review", "reason": intent.reason or "置信度不足或模型要求人工复核"}
         if action in {"open", "reopen"}:
@@ -809,11 +821,13 @@ class ManagedTradeExecutor:
                         and row.get("direction") == previous["direction"]]
             if len(eligible) != 1 or eligible[0].get("fingerprint") != previous["fingerprint"]:
                 return {"status": "review", "reason": "存在多个可重新进场的踏空信号，无法唯一关联"}
-        if any(row.get("contract") == previous["contract"] and row.get("status") not in {"closed", "error", "missed"}
+        if any(row.get("contract") == previous["contract"]
+               and row.get("direction") == previous["direction"]
+               and row.get("status") not in {"closed", "error", "missed"}
                for row in self.store.managed_trades(self.env)):
-            return {"status": "review", "reason": "该合约仍有未结束的托管交易，不能重复进场"}
+            return {"status": "review", "reason": "该方向仍有未结束的托管交易，不能重复进场"}
         try:
-            position = await self._live_position(previous["contract"])
+            position = await self._live_position(previous["contract"], previous["direction"])
             if _num(_position_value(position, "size")) != 0:
                 return {"status": "review", "reason": "重新进场前未能确认实时持仓为零"}
             order_ids = [leg.get("order_id") for leg in previous.get("entry_orders") or []]
@@ -934,7 +948,7 @@ class ManagedTradeExecutor:
             contract_info = await self._client_call("get_contract", state["contract"])
             # Existing exposure is not adopted implicitly. This prevents the
             # executor from managing manual positions or another channel's trade.
-            existing_position = await self._live_position(state["contract"])
+            existing_position = await self._live_position(state["contract"], state["direction"])
             if reentry_of and _num(_position_value(existing_position, "size")) != 0:
                 return self._review(state, "重新进场前实时持仓未能确认归零")
             existing_size = abs(_integer(_num(_position_value(existing_position, "size", default=0), Decimal(0)) or Decimal(0))) if existing_position else 0
@@ -992,7 +1006,8 @@ class ManagedTradeExecutor:
         result, order = await self._operation(
             key, "open", state["contract"], {"size": size, "price": intent.price, "direction": intent.direction,
                                           "margin_mode": "cross", "leverage": leverage},
-            lambda: self._place_entry(state["contract"], _signed(intent.direction, size), intent, leverage),
+            lambda: self._place_entry(state["contract"], _signed(intent.direction, size), intent, leverage,
+                                      state.get("position_mode")),
         )
         if result != "success":
             state["status"] = "unknown" if result == "unknown" else "review"
@@ -1004,13 +1019,29 @@ class ManagedTradeExecutor:
         self._save(state)
         return {"status": "pending", "state": state}
 
-    async def _place_entry(self, contract: str, size: int, intent: TradeIntent, leverage: int) -> Any:
+    async def _place_entry(self, contract: str, size: int, intent: TradeIntent, leverage: int,
+                           position_mode: str | None = None) -> Any:
+        if position_mode in _DUAL_MODES:
+            positions = await self._client_call("get_position", contract)
+            if isinstance(positions, list):
+                for position in positions:
+                    side = self._dual_position_direction(position)
+                    live_size = _num(_row_value(position, "size"), Decimal(0)) or Decimal(0)
+                    if side == intent.direction or live_size == 0:
+                        continue
+                    if side is None or self._position_margin_is_cross(position) is None:
+                        raise TradingError("对向持仓腿信息不完整，无法确认全仓杠杆是否可安全设置")
+                    if self._position_margin_is_cross(position) is True:
+                        current_limit = _num(_row_value(position, "lever")) or _num(_row_value(position, "cross_leverage_limit"))
+                        if current_limit is None or current_limit != Decimal(leverage):
+                            raise TradingError("Gate 双向全仓杠杆上限按合约共享；为避免改变对向持仓风险，已停止开仓")
         await self._client_call("set_leverage", contract, leverage)
         order_type = str(intent.order_type or "limit").lower()
         price = intent.price if order_type == "limit" else "0"
         tif = "gtc" if order_type == "limit" else "ioc"
         return await self._client_call(
-            "place_order", contract, size, price=price, tif=tif, reduce_only=False, text="t-managed"
+            "place_order", contract, size, price=price, tif=tif, reduce_only=False, text="t-managed",
+            pos_margin_mode="cross",
         )
 
     async def _cancel_pending_entry(self, state: dict, operation_fingerprint: str) -> dict:
@@ -1232,7 +1263,7 @@ class ManagedTradeExecutor:
             or state.get("state") in {"pending_entry", "pending_add", "pending_reduce", "range_partial_open"}
         ):
             return {"status": "review", "reason": "目标仓位仍有加仓或减仓委托处理中，确认完成后再加仓"}
-        position = await self._live_position(state["contract"])
+        position = await self._live_position(state["contract"], state["direction"])
         if position is None:
             return self._review(state, "无法确认实时持仓")
         actual = _num(_position_value(position, "size", default=0), Decimal(0)) or Decimal(0)
@@ -1260,7 +1291,7 @@ class ManagedTradeExecutor:
                 await self._cancel_if_present(state, "tp1_order_id")
                 if state.get("tp1_order_id"):
                     return self._review(state, "TP1 撤单未确认，暂停减仓以避免数量冲突")
-                confirmed = await self._live_position(state["contract"])
+                confirmed = await self._live_position(state["contract"], state["direction"])
                 confirmed_size = _num(_position_value(confirmed, "size"))
                 if confirmed_size != actual:
                     return self._review(state, "撤销 TP1 期间仓位发生变化，暂停市价减仓")
@@ -1293,7 +1324,7 @@ class ManagedTradeExecutor:
         )
 
     async def _miss_pending_entry(self, state: dict, operation_key: str, reason: str) -> dict | None:
-        position = await self._live_position(state["contract"])
+        position = await self._live_position(state["contract"], state["direction"])
         if position is None:
             return {"status": "review", "reason": "无法确认实时仓位，暂停踏空撤单"}
         size = _num(_position_value(position, "size"))
@@ -1306,7 +1337,7 @@ class ManagedTradeExecutor:
         if result.get("status") != "cancelled":
             return result
         # A fill can race a cancellation. Never label a live position as missed.
-        position = await self._live_position(state["contract"])
+        position = await self._live_position(state["contract"], state["direction"])
         size = _num(_position_value(position, "size"))
         if size is None:
             return self._review(state, "撤单后无法确认实际仓位")
@@ -1348,7 +1379,7 @@ class ManagedTradeExecutor:
                 f"{fingerprint}:update-entry:{state['fingerprint']}", "update_entry", state["contract"],
                 {"price": float(price), "size": state["requested_size"]},
                 lambda: self._place_entry(state["contract"], _signed(state["direction"], int(state["requested_size"])),
-                                          replacement, replacement.leverage),
+                                          replacement, replacement.leverage, self._position_mode),
             )
             state.update(status="pending" if result == "success" else "unknown" if result == "unknown" else "review",
                          state="pending_entry" if result == "success" else result,
@@ -1357,7 +1388,8 @@ class ManagedTradeExecutor:
                          entry_max=float(high) if high is not None else float(price),
                          stop_price=float(stop), tp1_price=float(tp) if tp else None,
                          take_profits=list(replacement.take_profits), error=None if result == "success" else str(order))
-            state.update(entry_orders=[], pending_order_id=None, entry_filled_size=0)
+            state.update(entry_orders=[], pending_order_id=None, entry_filled_size=0,
+                         position_mode=self._position_mode, margin_mode="cross")
             self._save(state)
             return {"status": state["status"], "state": state}
         if state.get("state") == "pending_entry" and not int(state.get("filled_size") or 0):
@@ -1376,7 +1408,7 @@ class ManagedTradeExecutor:
         changed = False
         tp = _num(intent.take_profits[0]) if intent.take_profits else _num(intent.tp)
         if tp is not None:
-            position = await self._live_position(state["contract"])
+            position = await self._live_position(state["contract"], state["direction"])
             actual = _num(_position_value(position, "size"))
             entry = _num(_position_value(position, "entry_price", "entry_price_avg", "average_entry_price"))
             if (actual is None or actual == 0 or abs(_integer(actual)) != int(state.get("filled_size") or 0)
@@ -1424,7 +1456,9 @@ class ManagedTradeExecutor:
         key = f"{operation_fingerprint}:add:{state['fingerprint']}:{size}"
         order_result, order = await self._operation(
             key, "add", state["contract"], {"size": size, "target": state["fingerprint"]},
-            lambda: self._client_call("place_order", state["contract"], _signed(state["direction"], size), price="0", tif="ioc", reduce_only=False, text="t-managed-add"),
+            lambda: self._client_call("place_order", state["contract"], _signed(state["direction"], size),
+                                      price="0", tif="ioc", reduce_only=False, text="t-managed-add",
+                                      pos_margin_mode="cross"),
         )
         if order_result != "success":
             return {"status": "unknown" if order_result in {"unknown", "submitting", "duplicate"} else "review", "reason": str(order)}
@@ -1438,14 +1472,94 @@ class ManagedTradeExecutor:
         return {"status": "pending", "state": state}
 
 
-    async def _live_position(self, contract: str) -> Any:
+    @staticmethod
+    def _position_margin_is_cross(position: Any) -> bool | None:
+        margin_mode = _row_value(position, "pos_margin_mode", "margin_mode")
+        if margin_mode is not None:
+            mode = str(margin_mode).strip().lower()
+            if mode in {"cross", "full", "全仓"}:
+                return True
+            if mode in {"isolated", "isolated_margin", "逐仓"}:
+                return False
+            return None
+        if _row_value(position, "position_mode") == "dual_plus":
+            return None
+        leverage = _num(_row_value(position, "leverage"))
+        if leverage is not None:
+            return leverage == 0
+        return None
+
+    @staticmethod
+    def _dual_position_direction(position: Any) -> str | None:
+        mode = str(_row_value(position, "mode", "position_mode", default="")).lower()
+        if mode in {"dual_long", "long", "buy"}:
+            return "long"
+        if mode in {"dual_short", "short", "sell"}:
+            return "short"
+        return None
+
+    def _signed_position(self, position: dict, direction: str) -> dict:
+        size = _num(_row_value(position, "size"))
+        if size is None:
+            raise TradingError("交易所返回的仓位数量无效")
+        result = dict(position)
+        quantity = abs(size)
+        result["size"] = str(quantity if direction == "long" else -quantity)
+        result["direction"] = direction
+        result["position_mode"] = "dual_plus" if (
+            position.get("position_mode") == "dual_plus" or self._position_mode == "dual_plus"
+        ) else "dual"
+        result["margin_mode"] = "cross"
+        return result
+
+    async def _live_position(self, contract: str, direction: str | None = None) -> Any:
         getter = getattr(self.client, "get_position", None)
         if getter is not None:
-            return await getter(contract)
-        positions = await self._client_call("get_positions")
-        if isinstance(positions, list):
-            return next((p for p in positions if _row_value(p, "contract") == contract), None)
-        return positions
+            position = await getter(contract)
+        else:
+            positions = await self._client_call("get_positions")
+            if isinstance(positions, list):
+                position = next((p for p in positions if _row_value(p, "contract") == contract), None)
+            else:
+                position = positions
+        if isinstance(position, list):
+            if direction not in {"long", "short"}:
+                raise TradingError("双向持仓查询必须指定目标仓位方向")
+            expected_mode = "dual_long" if direction == "long" else "dual_short"
+            split = self._position_mode == "dual_plus" or any(
+                _row_value(row, "position_mode") == "dual_plus" for row in position
+            )
+            side_positions = [
+                row for row in position if self._dual_position_direction(row) == direction
+                and not (split and _row_value(row, "pos_margin_mode") == "isolated")
+            ]
+            cross_positions = [row for row in side_positions
+                               if self._position_margin_is_cross(row) is True]
+            active_positions = [row for row in side_positions
+                                if (_num(_row_value(row, "size"), Decimal(0)) or Decimal(0)) != 0]
+            if len(cross_positions) > 1 or len(active_positions) > 1:
+                raise TradingError(f"{contract} {direction} 向存在多个仓位腿，无法安全区分全仓仓位")
+            if active_positions and (len(active_positions) != 1
+                                     or self._position_margin_is_cross(active_positions[0]) is not True):
+                raise TradingError(f"{contract} {direction} 向存在逐仓或模式不明的仓位，无法安全操作全仓仓位")
+            if len(cross_positions) == 1:
+                return self._signed_position(cross_positions[0], direction)
+            if active_positions:
+                raise TradingError(f"{contract} {direction} 向仓位不是全仓，托管执行已暂停")
+            return {"contract": contract, "size": "0", "mode": expected_mode,
+                    "leverage": "0", "position_mode": "dual_plus" if split else "dual", "direction": direction,
+                    "margin_mode": "cross"}
+        if isinstance(position, dict):
+            position_direction = self._dual_position_direction(position)
+            if position_direction is not None:
+                if direction is not None and direction != position_direction:
+                    return {"contract": contract, "size": "0", "mode": "dual_long" if direction == "long" else "dual_short",
+                            "leverage": "0", "position_mode": "dual", "direction": direction,
+                            "margin_mode": "cross"}
+                if self._position_margin_is_cross(position) is not True:
+                    raise TradingError(f"{contract} {position_direction} 向仓位不是全仓，托管执行已暂停")
+                return self._signed_position(position, position_direction)
+        return position
 
     async def refresh_reply_target(self, fingerprint: str) -> dict:
         """Refresh exchange truth for a resolved reply before classifying it."""
@@ -1454,7 +1568,7 @@ class ManagedTradeExecutor:
                           if row.get("fingerprint") == fingerprint), None)
             if state is None:
                 return {"available": False, "state": None, "position": None}
-            position = await self._live_position(state["contract"])
+            position = await self._live_position(state["contract"], state["direction"])
             if not isinstance(position, dict) or "size" not in position or position.get("error"):
                 return {"available": False, "state": state, "position": position}
             actual = _num(position.get("size"))
@@ -1494,7 +1608,7 @@ class ManagedTradeExecutor:
                         confirmed = await self._client_call("get_order", order_id, _contract=state["contract"])
                         if result != "success" or str(_row_value(confirmed, "status", default="")).lower() not in terminal:
                             return {"available": True, "state": state, "position": position}
-                position = await self._live_position(state["contract"])
+                position = await self._live_position(state["contract"], state["direction"])
                 if not isinstance(position, dict) or "size" not in position:
                     return {"available": False, "state": state, "position": position}
                 actual = _num(position.get("size"))
@@ -1542,7 +1656,7 @@ class ManagedTradeExecutor:
 
     async def _cancel_deleted_entry(self, state: dict) -> dict:
         try:
-            position = await self._live_position(state["contract"])
+            position = await self._live_position(state["contract"], state["direction"])
             if not isinstance(position, dict) or "size" not in position:
                 state["sync_error"] = "撤回信号后无法确认交易所持仓，稍后重试撤单"
                 self._save(state)
@@ -1597,7 +1711,7 @@ class ManagedTradeExecutor:
             self._save(state)
 
     async def _move_stop(self, state: dict, intent: TradeIntent, operation_fingerprint: str) -> dict:
-        position = await self._live_position(state["contract"])
+        position = await self._live_position(state["contract"], state["direction"])
         if position is None:
             return self._review(state, "无法确认实时持仓")
         actual = _num(_position_value(position, "size", default=0), Decimal(0)) or Decimal(0)
@@ -1654,7 +1768,7 @@ class ManagedTradeExecutor:
                 continue
             if state.get("profit_protection_stage") and not self._has_pending_reduce(state):
                 try:
-                    position = await self._live_position(state["contract"])
+                    position = await self._live_position(state["contract"], state["direction"])
                     await self._sync_profit_protection(state, position)
                 except Exception as exc:
                     state["sync_error"] = f"阶段止损同步失败，将继续核对: {type(exc).__name__}"
@@ -1686,7 +1800,7 @@ class ManagedTradeExecutor:
             if state.get("status") in {"review", "unknown"} and not self._has_pending_reduce(state):
                 if state.get("protection_retryable") and state.get("status") != "unknown":
                     try:
-                        position = await self._live_position(state["contract"])
+                        position = await self._live_position(state["contract"], state["direction"])
                         actual = _num(_position_value(position, "size"))
                         if (actual is not None and actual != 0
                                 and _direction_from_size(actual) == state.get("direction")
@@ -1700,7 +1814,7 @@ class ManagedTradeExecutor:
                         pass
                 # Observe unresolved exposure without replaying any mutation.
                 try:
-                    state["observed_position"] = await self._live_position(state["contract"])
+                    state["observed_position"] = await self._live_position(state["contract"], state["direction"])
                     state["last_observed_at"] = time.time()
                     self._save(state)
                 except Exception:
@@ -1755,7 +1869,7 @@ class ManagedTradeExecutor:
             if left and leg['status'] not in {'finished','cancelled','canceled','expired','failed'}:
                 remaining.append(leg)
         state['entry_orders'] = legs
-        position = await self._live_position(state['contract'])
+        position = await self._live_position(state['contract'], state['direction'])
         if position is None:
             self._review(state, '无法确认区间入场对应的实时持仓')
             return
@@ -1849,7 +1963,7 @@ class ManagedTradeExecutor:
             if filled <= 0:
                 terminal = order_status in {"finished", "closed", "cancelled", "canceled", "expired", "failed"}
                 if terminal and phase in {"pending_entry", "pending_add"}:
-                    observed = await self._live_position(state["contract"])
+                    observed = await self._live_position(state["contract"], state["direction"])
                     observed_size = _num(_position_value(observed, "size"))
                     expected_size = 0 if phase == "pending_entry" else _signed(state["direction"], int(state.get("filled_size") or 0))
                     if observed_size is None or observed_size != expected_size:
@@ -1863,7 +1977,7 @@ class ManagedTradeExecutor:
                     state["error"] = "限价订单终止且未成交"
                     self._save(state)
                 return
-            pos = await self._live_position(state["contract"])
+            pos = await self._live_position(state["contract"], state["direction"])
             if pos is None:
                 return
             actual = _num(_position_value(pos, "size", default=0), Decimal(0)) or Decimal(0)
@@ -1934,7 +2048,7 @@ class ManagedTradeExecutor:
             await self._protect_actual(state)
             return
 
-        position = await self._live_position(state["contract"])
+        position = await self._live_position(state["contract"], state["direction"])
         if position is None:
             return
         actual = _num(_position_value(position, "size", default=0), Decimal(0)) or Decimal(0)
@@ -1983,7 +2097,7 @@ class ManagedTradeExecutor:
             return
         if self._has_pending_reduce(state) or state.get("status") != "open":
             return
-        position = await self._live_position(state["contract"])
+        position = await self._live_position(state["contract"], state["direction"])
         actual = _num(_position_value(position, "size"))
         if actual is None or abs(_integer(actual)) != int(state.get("filled_size") or 0):
             self._review(state, "实时持仓数量发生未经托管操作确认的变化")
@@ -2005,6 +2119,16 @@ class ManagedTradeExecutor:
 
 
     async def _ensure_stop_protection(self, state: dict, size: int) -> bool:
+        def matches_leg(order: Any) -> bool:
+            initial = _row_value(order, "initial", default={}) or {}
+            margin_mode = _row_value(order, "pos_margin_mode")
+            if margin_mode != "cross" and (margin_mode is not None or state.get("position_mode") == "dual_plus"):
+                return False
+            if state.get("position_mode") not in _DUAL_MODES:
+                return True
+            expected_auto_size = "close_long" if state["direction"] == "long" else "close_short"
+            return _row_value(initial, "auto_size") == expected_auto_size
+
         def valid_stop(order: Any) -> bool:
             initial = _row_value(order, "initial", default={}) or {}
             flags = (_row_value(order, "reduce_only", "reduceOnly"), _row_value(order, "close", "closePosition"),
@@ -2014,6 +2138,7 @@ class ManagedTradeExecutor:
             status = str(_row_value(order, "status", default="")).lower()
             trigger = _row_value(order, "trigger", default={}) or {}
             return (protected and finish in {"", "open"} and status in {"open", "new", "put", "pending"}
+                    and matches_leg(order)
                     and _num(_row_value(trigger, "price")) == _num(state.get("stop_price")))
 
         stop_id = state.get("stop_order_id")
@@ -2023,6 +2148,11 @@ class ManagedTradeExecutor:
                 return True
             if str(_row_value(stop, "finish_as", default="")).lower() == "succeeded":
                 return False  # A triggered stop may have a closing order still in flight.
+            if not matches_leg(stop):
+                # Do not cancel another leg's stop when repairing this position.
+                state["stop_order_id"] = None
+                stop_id = None
+                self._save(state)
         operations = self.store.trade_operations_for(self.env, state["fingerprint"], "protect_sl")
         for operation in operations:
             if operation["status"] in {"unknown", "submitting"}:
@@ -2072,9 +2202,16 @@ class ManagedTradeExecutor:
 
     async def _replace_stop_order(self, state: dict, size: int, price: Decimal, operation_key: str) -> bool:
         rule = 2 if state["direction"] == "long" else 1
+        auto_size = None
+        if state.get("position_mode") in _DUAL_MODES:
+            auto_size = "close_long" if state["direction"] == "long" else "close_short"
         result, response = await self._operation(
-            f"{operation_key}:new", "protect_sl", state["contract"], {"size": size, "price": float(price)},
-            lambda: self._price_order(state["contract"], -_signed(state["direction"], size), price, rule, close=True),
+            f"{operation_key}:new", "protect_sl", state["contract"],
+            {"size": size, "price": float(price), "auto_size": auto_size},
+            lambda: self._price_order(
+                state["contract"], 0 if auto_size else -_signed(state["direction"], size),
+                price, rule, close=True, auto_size=auto_size,
+            ),
         )
         if result != "success":
             state["error"] = f"replacement stop {result}: {response}"
@@ -2104,7 +2241,7 @@ class ManagedTradeExecutor:
         return True
 
     async def _protect_actual(self, state: dict) -> None:
-        position = await self._live_position(state["contract"])
+        position = await self._live_position(state["contract"], state["direction"])
         if position is None:
             state["state"] = "review"
             state["status"] = "review"
@@ -2150,12 +2287,13 @@ class ManagedTradeExecutor:
         active: list[dict] = []
         positions: list[dict] = []
         available = True
-        by_contract: dict[str, Any] = {}
+        by_contract: dict[tuple[str, str], Any] = {}
         for state in rows:
             try:
-                if state["contract"] not in by_contract:
-                    by_contract[state["contract"]] = await self._live_position(state["contract"])
-                position = by_contract[state["contract"]]
+                position_key = (state["contract"], state["direction"])
+                if position_key not in by_contract:
+                    by_contract[position_key] = await self._live_position(state["contract"], state["direction"])
+                position = by_contract[position_key]
             except Exception as exc:
                 position = {"error": f"{type(exc).__name__}: {exc}"}
             if not isinstance(position, dict) or position.get("error") or "size" not in position:

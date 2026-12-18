@@ -215,12 +215,96 @@ class GateFuturesClient:
     async def get_account(self) -> Any:
         return await self._request("GET", "/futures/usdt/accounts", retry=True)
 
+    @staticmethod
+    def _account_position_mode(account: Any) -> str | None:
+        if not isinstance(account, dict):
+            return None
+        mode = str(account.get("position_mode") or "").strip().lower()
+        if mode:
+            return mode if mode in {"single", "dual", "dual_plus"} else None
+        legacy_mode = str(account.get("mode") or "").strip().lower()
+        if legacy_mode in {"dual_plus", "split", "分仓"}:
+            return "dual_plus"
+        value = account.get("in_dual_mode", account.get("dual_mode"))
+        if str(value).strip().lower() in {"true", "yes", "1"} or legacy_mode in {"dual", "hedge", "双向"}:
+            return "dual"
+        if str(value).strip().lower() in {"false", "no", "0"} or legacy_mode in {"single", "one-way", "one_way", "单向"}:
+            return "single"
+        return None
+
+    @classmethod
+    def _account_uses_dual_mode(cls, account: Any) -> bool:
+        return cls._account_position_mode(account) in {"dual", "dual_plus"}
+
+    @classmethod
+    def _account_uses_split_mode(cls, account: Any) -> bool:
+        return cls._account_position_mode(account) == "dual_plus"
+
+    @staticmethod
+    def _normalize_dual_positions(positions: Any, *, position_mode: str = "dual") -> Any:
+        if not isinstance(positions, list):
+            return positions
+        normalized = []
+        for position in positions:
+            if not isinstance(position, dict):
+                normalized.append(position)
+                continue
+            row = dict(position)
+            mode = str(row.get("mode") or "").lower()
+            direction = "long" if mode == "dual_long" else "short" if mode == "dual_short" else None
+            if direction is not None:
+                try:
+                    size = abs(Decimal(str(row.get("size", 0))))
+                    signed_size = size if direction == "long" else -size
+                    row["size"] = int(signed_size) if signed_size == signed_size.to_integral_value() else float(signed_size)
+                    row["direction"] = direction
+                    row.setdefault("position_mode", position_mode)
+                    if row.get("pos_margin_mode") is not None:
+                        row["margin_mode"] = row["pos_margin_mode"]
+                    elif row["position_mode"] != "dual_plus":
+                        leverage = Decimal(str(row.get("leverage")))
+                        row["margin_mode"] = "cross" if leverage == 0 else "isolated"
+                except (InvalidOperation, TypeError, ValueError, OverflowError):
+                    pass
+            normalized.append(row)
+        return normalized
+
     async def get_positions(self, contract: str | None = None) -> Any:
         if contract:
-            return await self.get_position(contract)
-        return await self._request("GET", "/futures/usdt/positions", retry=True)
+            positions = await self.get_position(contract)
+            return self._normalize_dual_positions(positions)
+        account = await self.get_account()
+        positions = await self._request("GET", "/futures/usdt/positions", retry=True)
+        if self._account_uses_split_mode(account):
+            return self._normalize_dual_positions(positions, position_mode="dual_plus")
+        if self._account_uses_dual_mode(account):
+            return self._normalize_dual_positions(positions)
+        return positions
 
     async def get_position(self, contract: str) -> Any:
+        account = await self.get_account()
+        if self._account_uses_split_mode(account):
+            # The list includes both margin modes on both sides of a contract.
+            rows = await self._request("GET", "/futures/usdt/positions", retry=True)
+            if not isinstance(rows, list) or any(not isinstance(row, dict) or not row.get("contract") for row in rows):
+                raise TradingError("Gate 返回的分仓持仓列表无效")
+            positions = [dict(row, position_mode="dual_plus") for row in rows if row["contract"] == contract]
+            if any(row.get("pos_margin_mode") not in {"cross", "isolated"}
+                   or row.get("mode") not in {"dual_long", "dual_short"} for row in positions):
+                raise TradingError(f"Gate 未确认 {contract} 分仓的方向或保证金模式")
+            return positions
+        if self._account_uses_dual_mode(account):
+            try:
+                return await self._request(
+                    "GET", f"/futures/usdt/dual_comp/positions/{contract}", retry=True
+                )
+            except TradingError as exc:
+                # Gate returns POSITION_NOT_FOUND for a contract with no
+                # dual-mode position yet. Treat that as two empty legs so a
+                # first opening can proceed; other read failures stay fatal.
+                if exc.label == "POSITION_NOT_FOUND":
+                    return []
+                raise
         return await self._request("GET", f"/futures/usdt/positions/{contract}", retry=True)
 
     async def get_ticker(self, contract: str) -> Any:
@@ -266,6 +350,16 @@ class GateFuturesClient:
         return await self._request("GET", "/futures/usdt/price_orders", params=params, retry=True)
 
     # ------------------------------------------------------------- write
+    async def _order_position_mode(self, pos_margin_mode: str | None) -> str:
+        if pos_margin_mode not in {None, "cross", "isolated"}:
+            raise TradingError("保证金模式必须为 cross 或 isolated")
+        mode = self._account_position_mode(await self.get_account())
+        if mode is None:
+            raise TradingError("无法确认 Gate 账户持仓模式，未提交委托")
+        if pos_margin_mode is not None and mode != "dual_plus":
+            raise TradingError("请将 Gate USDT 永续合约账户持仓模式设置为分仓后再提交委托")
+        return mode
+
     async def place_order(
         self,
         contract: str,
@@ -275,11 +369,20 @@ class GateFuturesClient:
         reduce_only: bool = False,
         close: bool = False,
         text: str = "t-ict",
+        auto_size: str | None = None,
+        *,
+        pos_margin_mode: str | None = None,
     ) -> Any:
         if isinstance(size, bool) or not math.isfinite(float(size)) or float(size) != int(size):
             raise TradingError("Only whole-contract sizes are supported")
         if tif not in {"ioc", "gtc", "poc", "fok"} or (close and size != 0):
             raise TradingError("Invalid order time-in-force or close size")
+        if auto_size is not None:
+            if auto_size not in {"close_long", "close_short"} or size != 0 or not reduce_only:
+                raise TradingError("Dual-mode close requires size=0, reduce_only=true, and a valid auto_size")
+        mode = await self._order_position_mode(pos_margin_mode)
+        if auto_size is not None and mode == "single":
+            raise TradingError("auto_size is only valid in Gate dual position mode")
         body: dict[str, Any] = {
             "contract": contract,
             "size": int(size),
@@ -291,6 +394,10 @@ class GateFuturesClient:
             body["reduce_only"] = True
         if close:
             body["close"] = True
+        if auto_size is not None:
+            body["auto_size"] = auto_size
+        if mode == "dual_plus":
+            body["pos_margin_mode"] = pos_margin_mode or "cross"
         return await self._request("POST", "/futures/usdt/orders", json_body=body)
 
     async def cancel_order(self, order_id: str) -> Any:
@@ -313,10 +420,17 @@ class GateFuturesClient:
         # it before changing the position so an invalid request cannot reach
         # the exchange, and use the position limit when it is lower than the
         # static contract limit.
+        account = await self.get_account()
+        split_mode = self._account_uses_split_mode(account)
+        dual_mode = self._account_uses_dual_mode(account)
         contract_info = await self.get_contract(contract)
         current_position = await self.get_position(contract)
+        current_positions = current_position if isinstance(current_position, list) else [current_position]
+        if split_mode:
+            current_positions = [row for row in current_positions if row.get("pos_margin_mode") == "cross"]
+        had_positions = bool(current_positions)
         limits: list[tuple[str, int]] = []
-        for row in (contract_info, current_position):
+        for row in [contract_info, *current_positions]:
             if not isinstance(row, dict):
                 continue
             for field in ("leverage_min", "leverage_max"):
@@ -336,34 +450,84 @@ class GateFuturesClient:
                 f"{contract} 杠杆 {leverage}x 超出交易所范围 [{minimum}, {maximum}]",
                 label="LEVERAGE_EXCEEDED",
             )
+        if split_mode:
+            result = await self._request(
+                "POST", f"/futures/usdt/positions/{contract}/set_leverage",
+                params={"margin_mode": "cross", "leverage": str(leverage)},
+            )
+            # Both sides share the cross leverage. Gate requires a side for this read.
+            confirmed = await self._request(
+                "GET", f"/futures/usdt/get_leverage/{contract}",
+                params={"pos_margin_mode": "cross", "dual_side": "dual_long"}, retry=True,
+            )
+            try:
+                actual = Decimal(str(confirmed.get("Lever", confirmed.get("lever"))))
+            except (AttributeError, InvalidOperation):
+                actual = None
+            if actual is None or not actual.is_finite() or actual != leverage:
+                raise TradingError("交易所未确认分仓的全仓杠杆，未提交开仓订单", label="MARGIN_MODE_UNCONFIRMED")
+            return result
+        leverage_path = (f"/futures/usdt/dual_comp/positions/{contract}/leverage" if dual_mode
+                         else f"/futures/usdt/positions/{contract}/leverage")
         await self._request(
-            "POST", f"/futures/usdt/positions/{contract}/leverage",
+            "POST", leverage_path,
             params={"leverage": "0", "cross_leverage_limit": str(leverage)},
         )
         position = await self.get_position(contract)
-        if not isinstance(position, dict):
+        positions = position if isinstance(position, list) else [position]
+        if dual_mode and not had_positions and not positions:
+            # No existing leg exists to echo the new leverage yet. The dual
+            # leverage endpoint accepted the cross setting; the opening order
+            # will create the first position and be reconciled afterward.
+            return position
+        if not positions or any(not isinstance(row, dict) for row in positions):
             raise TradingError("无法确认全仓保证金模式，未提交开仓订单", label="MARGIN_MODE_UNCONFIRMED")
-        mode = position.get("pos_margin_mode")
-        if mode is not None:
-            cross = mode == "cross"
-        else:
-            raw_leverage = position.get("leverage")
+        confirmations = []
+        for row in positions:
+            raw_mode = row.get("pos_margin_mode", row.get("margin_mode"))
+            if raw_mode is not None:
+                normalized_mode = str(raw_mode).strip().lower()
+                cross = normalized_mode == "cross"
+                isolated = normalized_mode in {"isolated", "isolated_margin"}
+            else:
+                raw_leverage = row.get("leverage")
+                try:
+                    leverage_value = Decimal(str(raw_leverage))
+                    cross = type(raw_leverage) in (str, int, float) and leverage_value == 0
+                    isolated = type(raw_leverage) in (str, int, float) and leverage_value > 0
+                except InvalidOperation:
+                    cross = False
+                    isolated = False
             try:
-                cross = type(raw_leverage) in (str, int, float) and Decimal(str(raw_leverage)) == 0
-            except InvalidOperation:
-                cross = False
-        try:
-            limit = float(position.get("cross_leverage_limit"))
-        except (TypeError, ValueError, OverflowError):
-            limit = None
-        if not cross or limit != leverage:
+                limit = float(row.get("cross_leverage_limit"))
+            except (TypeError, ValueError, OverflowError):
+                limit = None
+            if dual_mode:
+                side_mode = str(row.get("mode") or "").lower()
+                if side_mode not in {"dual_long", "dual_short"}:
+                    continue
+                if isolated:
+                    # The split mode can keep an isolated position on the
+                    # opposite side. Cross leverage changes must not require
+                    # or overwrite that independent leg's leverage.
+                    continue
+            confirmations.append(cross and limit == leverage)
+        if not confirmations or not all(confirmations):
             raise TradingError("交易所未确认全仓模式或指定杠杆，未提交开仓订单", label="MARGIN_MODE_UNCONFIRMED")
         return position
 
-    async def close_position(self, contract: str, size: float | None = None, price: float | None = None) -> Any:
+    async def close_position(self, contract: str, size: float | None = None, price: float | None = None,
+                             *, auto_size: str | None = None, pos_margin_mode: str | None = None) -> Any:
+        if auto_size is not None:
+            if size is not None or auto_size not in {"close_long", "close_short"}:
+                raise TradingError("Dual-mode full close requires a valid auto_size and no explicit size")
+            return await self.place_order(
+                contract, 0, price=price or "0", tif="gtc" if price else "ioc",
+                reduce_only=True, auto_size=auto_size, pos_margin_mode=pos_margin_mode,
+            )
         return await self.place_order(
             contract, size if size is not None else 0, price=price or "0",
-            tif="gtc" if price else "ioc", reduce_only=True, close=size is None,
+            tif="gtc" if price else "ioc", reduce_only=True, close=size is None, pos_margin_mode=pos_margin_mode,
         )
 
     async def place_price_order(
@@ -375,16 +539,28 @@ class GateFuturesClient:
         close: bool = True,
         order_price: float | str = "0",
         reduce_only: bool = True,
+        auto_size: str | None = None,
+        *,
+        pos_margin_mode: str | None = None,
     ) -> Any:
         if isinstance(size, bool) or not math.isfinite(float(size)) or float(size) != int(size):
             raise TradingError("Only whole-contract trigger sizes are supported")
         if not math.isfinite(float(trigger_price)) or float(trigger_price) <= 0 or rule not in {1, 2}:
             raise TradingError("Invalid trigger price or rule")
+        mode = await self._order_position_mode(pos_margin_mode)
+        dual_mode = mode in {"dual", "dual_plus"}
+        if auto_size is not None:
+            if auto_size not in {"close_long", "close_short"} or not close or size != 0 or not reduce_only:
+                raise TradingError("Dual-mode stop close requires size=0, reduce_only=true, and a valid auto_size")
+            if not dual_mode:
+                raise TradingError("auto_size is only valid in Gate dual position mode")
+        dual_partial_close = close and size != 0 and dual_mode
+        if dual_partial_close and not reduce_only:
+            raise TradingError("Dual-mode partial stop orders must be reduce-only")
         body: dict[str, Any] = {
             "initial": {
                 "contract": contract,
-                "size": 0 if close else int(size),
-                "close": close,
+                "size": int(size) if dual_partial_close else 0 if close else int(size),
                 "price": str(order_price),
                 "reduce_only": reduce_only,
                 "tif": "ioc" if str(order_price) == "0" else "gtc",
@@ -397,6 +573,12 @@ class GateFuturesClient:
                 "expiration": 86400,
             },
         }
+        if close and auto_size is None and not dual_partial_close:
+            body["initial"]["close"] = True
+        if auto_size is not None:
+            body["initial"]["auto_size"] = auto_size
+        if mode == "dual_plus":
+            body["pos_margin_mode"] = pos_margin_mode or "cross"
         return await self._request("POST", "/futures/usdt/price_orders", json_body=body)
 
     async def amend_price_order(self, order_id: str, trigger_price: float) -> Any:

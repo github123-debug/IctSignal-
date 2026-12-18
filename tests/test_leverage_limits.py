@@ -16,6 +16,9 @@ class FakeGateClient(GateFuturesClient):
     async def get_contract(self, contract: str):
         return {"name": contract, "leverage_min": "1", "leverage_max": "75"}
 
+    async def get_account(self):
+        return {"in_dual_mode": False}
+
     async def get_position(self, contract: str):
         self.position_reads += 1
         return {

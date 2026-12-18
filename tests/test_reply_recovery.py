@@ -33,7 +33,7 @@ class GateStub:
         self.unavailable = set()
 
     async def get_account(self):
-        return {"mode": "single", "available": "1000"}
+        return {"position_mode": "dual_plus", "available": "1000"}
 
     async def get_contract(self, contract):
         return {"name": contract, "quanto_multiplier": "0.1", "order_size_min": 1,
@@ -43,8 +43,9 @@ class GateStub:
         self.position_reads.append(contract)
         if contract in self.unavailable:
             raise TradingError("position temporarily unavailable", retryable=True)
-        return {"contract": contract, "size": str(self.size), "entry_price": str(self.average),
-                "mark_price": "90"}
+        return [{"contract": contract, "size": str(self.size), "entry_price": str(self.average),
+                 "mode": "dual_short" if self.size <= 0 else "dual_long",
+                 "position_mode": "dual_plus", "pos_margin_mode": "cross", "mark_price": "90"}]
 
     async def get_ticker(self, contract):
         return {"contract": contract, "last": "90", "mark_price": "90"}
@@ -73,6 +74,7 @@ class GateStub:
     async def place_price_order(self, contract, size, trigger_price, rule, **kwargs):
         order_id = f"stop-{len(self.stops) + 1}"
         self.stops[order_id] = {"id": order_id, "status": "open", "reduce_only": True,
+                                "pos_margin_mode": "cross", "initial": {"auto_size": kwargs.get("auto_size")},
                                 "trigger": {"price": str(trigger_price)}}
         return {"id": order_id}
 
