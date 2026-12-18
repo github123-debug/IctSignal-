@@ -680,13 +680,15 @@ class ManagedTradeExecutor:
     async def _size(self, intent: TradeIntent, contract: dict, execution_price: Any = None,
                     *, risk_budget: Decimal | None = None) -> int | None:
         explicit = _num(intent.size)
+        quanto = _num(_row_value(contract, "quanto_multiplier"))
+        if quanto is None or quanto <= 0:
+            raise TradingError("缺少有效的合约乘数，无法核实委托张数")
         if risk_budget is not None:
             price = _num(execution_price, _num(intent.price))
             stop = _num(intent.sl)
-            quanto = _num(_row_value(contract, "quanto_multiplier"))
             leverage = _num(intent.leverage, Decimal(self._setting("auto_trade_leverage", 100)))
             if (risk_budget <= 0 or price is None or price <= 0 or stop is None or stop <= 0
-                    or price == stop or quanto is None or quanto <= 0 or leverage is None or leverage <= 0):
+                    or price == stop or leverage is None or leverage <= 0):
                 return None
             account = await self._client_call("get_account")
             available = _num(_row_value(account, "available", "available_balance", "available_margin"))
@@ -722,12 +724,11 @@ class ManagedTradeExecutor:
                     # If the model provides a range, position_pct is its lower end.
                     margin = available * pct / Decimal(100)
                 price = _num(execution_price, _num(intent.price))
-                quanto = _num(_row_value(contract, "quanto_multiplier", default=1), Decimal(1)) or Decimal(1)
                 requested_leverage = _num(intent.leverage, Decimal(self._setting("auto_trade_leverage", 100))) or Decimal(1)
                 max_leverage = Decimal(str(self._setting("auto_trade_max_leverage", 100)))
                 if requested_leverage > max_leverage:
                     return None
-                if price is None or price <= 0 or quanto <= 0:
+                if price is None or price <= 0:
                     return None
                 value = _integer(margin * requested_leverage / (price * quanto))
         min_raw = _num(_row_value(contract, "order_size_min", default=1), Decimal(1)) or Decimal(1)
@@ -738,8 +739,7 @@ class ManagedTradeExecutor:
             return None
         min_quote = _num(_row_value(contract, "order_size_min_quote"))
         price_value = _num(execution_price, _num(intent.price))
-        multiplier = _num(_row_value(contract, "quanto_multiplier", default=1), Decimal(1)) or Decimal(1)
-        if min_quote and price_value and Decimal(value) * multiplier * price_value < min_quote:
+        if min_quote and price_value and Decimal(value) * quanto * price_value < min_quote:
             return None
         return value
 
@@ -926,12 +926,20 @@ class ManagedTradeExecutor:
             return self._review(state, "只支持 limit 或 market 入场")
         if intent.order_type and str(intent.order_type).lower() == "limit" and (_num(intent.price) is None or _num(intent.price) <= 0):
             return self._review(state, "限价单需要有效限价")
-        if _num(intent.price) is None or _num(intent.sl) is None:
-            return self._review(state, "开仓缺少入场价或止损价")
-        if intent.requires_review or intent.confidence < float(self._setting("auto_trade_min_confidence", 0.9)):
-            return self._review(state, intent.reason or "置信度不足或模型要求人工复核")
         stop = _num(intent.sl)
         entry_level = _num(intent.price)
+        if entry_level is None or entry_level <= 0 or stop is None or stop <= 0:
+            return self._review(state, "入场价和止损价必须是有效正数")
+        if intent.position_pct is not None or intent.position_pct_max is not None:
+            lower_pct = _num(intent.position_pct)
+            upper_pct = _num(intent.position_pct_max) if intent.position_pct_max is not None else lower_pct
+            limit = Decimal(str(self._setting("auto_trade_max_position_pct", 10)))
+            if intent.size is not None:
+                return self._review(state, "同时指定了合约张数和仓位比例，需人工确认数量")
+            if lower_pct is None or upper_pct is None or not 0 < lower_pct <= upper_pct <= limit:
+                return self._review(state, f"开仓仓位比例不完整或超出本地上限 {limit:g}%")
+        if intent.requires_review or intent.confidence < float(self._setting("auto_trade_min_confidence", 0.9)):
+            return self._review(state, intent.reason or "置信度不足或模型要求人工复核")
         if intent.direction == "long" and stop >= entry_level:
             return self._review(state, "多单止损价必须低于入场价")
         if intent.direction == "short" and stop <= entry_level:
@@ -966,10 +974,26 @@ class ManagedTradeExecutor:
                 # both position sizing and the leverage mutation.
                 requested_leverage = int(exchange_max)
                 intent = replace(intent, leverage=requested_leverage)
+            # A pending order may fill after a restart or a lost acknowledgement.
+            # A review raised before submission has no exposure to reserve.
             active = [
                 row for row in self.store.managed_trades(self.env)
-                if row.get("status") in {"open", "pending"}
+                if row.get("status") in {"open", "pending", "unknown"}
+                or (row.get("status") == "review" and (
+                    row.get("entry_order_id") or row.get("entry_orders")
+                    or row.get("pending_order_id") or row.get("filled_size")
+                ))
             ]
+            for row in active:
+                if row.get("contract") != state["contract"] or row.get("margin_mode", "cross") != "cross":
+                    continue
+                if row.get("direction") == state["direction"]:
+                    return self._review(state, "同合约同方向已有持仓、挂单或未核对的委托，暂停重复开仓")
+                if row.get("status") in {"pending", "unknown", "review"} and (
+                    row.get("direction") not in {"long", "short"}
+                    or _num(row.get("leverage")) != requested_leverage
+                ):
+                    return self._review(state, "对向全仓委托尚未核对，不能修改该合约的共享杠杆")
             if len(active) >= int(self._setting("auto_trade_max_positions", 1)):
                 return self._review(state, "托管持仓已达到最大同时持仓数")
             risk_budget = _num(state.get("risk_budget_usdt")) if reentry_of else None
@@ -1461,7 +1485,12 @@ class ManagedTradeExecutor:
                                       pos_margin_mode="cross"),
         )
         if order_result != "success":
-            return {"status": "unknown" if order_result in {"unknown", "submitting", "duplicate"} else "review", "reason": str(order)}
+            if order_result in {"unknown", "submitting", "duplicate"}:
+                state.update(status="unknown", state="unknown",
+                             error="加仓提交结果未知，请核对交易所委托和持仓，禁止重复加仓")
+                self._save(state)
+                return {"status": "unknown", "reason": state["error"]}
+            return {"status": "review", "reason": str(order)}
         order_id = _row_value(order, "id", "order_id")
         state["state"] = "pending_add"
         state["status"] = "pending"

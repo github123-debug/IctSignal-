@@ -187,6 +187,31 @@ async def test_photo_signal_and_photo_reply_recover_pending_position_reduce_70_a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("code,remaining", [("1216-02", -100), ("1216-01", -30)])
+async def test_numbered_reply_cannot_reduce_an_older_different_signal(tmp_path, code, remaining):
+    store, gate, model, executor, trader, listener = harness(tmp_path)
+    try:
+        await open_signal(listener)
+        gate.size = -100
+        gate.orders["1"].update(left="0", status="finished")
+        await executor.reconcile()
+        # A new signal was posted as a reply to an older update, but never opened.
+        store.insert_tg_message(dict(chat_id=-10010, message_id=103, sent_ts=1000,
+                                     text="止损调整", reply_to_message_id=100))
+        store.insert_tg_message(dict(chat_id=-10010, message_id=105, sent_ts=2000,
+                                     text=SIGNAL.replace("1216-01", code), reply_to_message_id=103))
+        await listener._on_new_message(event(tg_message(110, NOTICE, reply=105)))
+        await drain(listener)
+        assert gate.size == remaining
+        assert len(gate.placed) == (1 if code != "1216-01" else 2)
+        if code != "1216-01":
+            assert len(model.contexts) == 1
+            assert store.managed_trades("demo")[0]["stop_price"] == 110
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reference", ["⭐1216-01", "ZEC空单", "ETH分析，编号1216-01"])
 async def test_remote_reply_text_resolves_code_or_unique_live_symbol(tmp_path, reference):
     store, gate, model, executor, trader, listener = harness(tmp_path)

@@ -257,6 +257,30 @@ def test_dual_context_keeps_long_and_short_positions_separate(tmp_path):
     store.close()
 
 
+def test_unconfirmed_add_cannot_be_repeated_by_a_second_message(tmp_path):
+    store = SignalStore(tmp_path / "add.sqlite3")
+    exchange = DualExchange(dual_leg(short_size="4"))
+    state = managed_state("short", 4)
+    store.save_managed_trade("demo", state)
+    intent = TradeIntent(is_trading=True, action="add", contract="HYPE_USDT", direction="short",
+                         confidence=1, size=1, target_fingerprint=state["fingerprint"])
+
+    async def lost_ack(*args, **kwargs):
+        exchange.placed.append(kwargs)
+        raise TradingError("acknowledgement lost", unknown=True)
+
+    exchange.place_order = lost_ack
+    try:
+        executor = ManagedTradeExecutor(settings(), store, exchange)
+        assert asyncio.run(executor.execute("tg:10:101", intent))["status"] == "unknown"
+        executor = ManagedTradeExecutor(settings(), store, exchange)
+        assert asyncio.run(executor.execute("tg:10:102", intent))["status"] == "review"
+        assert len(exchange.placed) == 1
+        assert store.managed_trades("demo")[0]["status"] == "unknown"
+    finally:
+        store.close()
+
+
 def test_dual_add_order_uses_only_the_managed_direction(tmp_path):
     store = SignalStore(tmp_path / "dual.sqlite3")
     exchange = DualExchange(dual_leg(long_size="2", short_size="4"))

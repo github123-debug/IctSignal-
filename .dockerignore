@@ -11,6 +11,9 @@ data
 *.db
 *.db-shm
 *.db-wal
+*.sqlite3
+*.sqlite3-*
+.preview-history
 *.session
 *.session-journal
 backups
