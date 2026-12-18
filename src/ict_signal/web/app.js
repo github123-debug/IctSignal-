@@ -984,9 +984,10 @@ function renderTradePositions() {
     const cross = position.pos_margin_mode != null
       ? position.pos_margin_mode === "cross"
       : position.leverage != null && Number(position.leverage) === 0;
-    const leverage = cross ? position.cross_leverage_limit : position.leverage;
+    const leverage = position.lever ?? (cross ? position.cross_leverage_limit : position.leverage);
     const margin = cross ? "全仓" : "逐仓";
-    return `<tr>
+    const splitMargin = position.position_mode === "dual_plus" ? position.pos_margin_mode : null;
+    return `<tr data-margin-mode="${escapeHTML(splitMargin ?? "")}">
       <td>${escapeHTML(position.contract)}</td>
       <td><span class="direction-badge direction-${direction}">${direction === "long" ? "LONG" : "SHORT"}</span></td>
       <td>${escapeHTML(position.size)}</td><td>${fmtMoney(position.entry_price)}</td>
@@ -995,7 +996,7 @@ function renderTradePositions() {
       <td class="trade-actions">
         <button class="text-button btn btn-sm btn-outline-secondary" type="button" data-trade-add data-contract="${escapeHTML(position.contract)}" data-dir="${direction}">加仓</button>
         <button class="text-button btn btn-sm btn-outline-secondary" type="button" data-trade-tp data-contract="${escapeHTML(position.contract)}" data-size="${escapeHTML(position.size)}">止盈止损</button>
-        <button class="text-button btn btn-sm btn-outline-danger" type="button" data-trade-close data-contract="${escapeHTML(position.contract)}">平仓</button>
+        <button class="text-button btn btn-sm btn-outline-danger" type="button" data-trade-close data-contract="${escapeHTML(position.contract)}" data-dir="${direction}">平仓</button>
       </td></tr>`;
   }).join("");
 }
@@ -1167,10 +1168,11 @@ async function submitTradeOrder() {
     return;
   }
   const signed = direction === "long" ? Math.abs(size) : -Math.abs(size);
+  const marginMode = appState.tradeAccount?.position_mode === "dual_plus" ? "cross" : undefined;
   try {
     const result = await api("/api/trade/orders", {
       method: "POST",
-      body: JSON.stringify({ contract, size: signed, price }),
+      body: JSON.stringify({ contract, size: signed, price, pos_margin_mode: marginMode }),
     });
     toast(`下单成功 ${result.id || ""}`);
     const triggers = [
@@ -1181,7 +1183,7 @@ async function submitTradeOrder() {
       if (trigger) {
         await api("/api/trade/price_orders", {
           method: "POST",
-          body: JSON.stringify({ contract, size: -signed, trigger_price: trigger, rule, close: true }),
+          body: JSON.stringify({ contract, size: -signed, trigger_price: trigger, rule, close: true, pos_margin_mode: marginMode }),
         });
       }
     }
@@ -1197,22 +1199,24 @@ async function tradeRowAction(type, contract, extra) {
   try {
     if (type === "close") {
       if (real && !window.confirm(`确认平仓 ${contract}（真实资金环境）？`)) return;
-      await api(`/api/trade/positions/${contract}/close`, { method: "POST", body: JSON.stringify({}) });
+      await api(`/api/trade/positions/${contract}/close`, {
+        method: "POST", body: JSON.stringify({ direction: extra.direction, pos_margin_mode: extra.marginMode }),
+      });
       toast("已平仓");
     } else if (type === "add") {
       const value = window.prompt(`加仓 ${contract}（${extra.direction}），张数：`);
       if (!value) return;
       const signed = extra.direction === "long" ? Math.abs(Number(value)) : -Math.abs(Number(value));
       if (!Number.isFinite(signed) || signed === 0) { toast("张数无效", true); return; }
-      await api("/api/trade/orders", { method: "POST", body: JSON.stringify({ contract, size: signed, price: "0" }) });
+      await api("/api/trade/orders", { method: "POST", body: JSON.stringify({ contract, size: signed, price: "0", pos_margin_mode: extra.marginMode }) });
       toast("加仓已提交");
     } else if (type === "tp") {
       const direction = tradeSide(extra.size);
       const size = Number(extra.size);
       const tp = window.prompt(`止盈触发价（留空跳过）：`);
       const sl = window.prompt(`止损触发价（留空跳过）：`);
-      if (tp) await api("/api/trade/price_orders", { method: "POST", body: JSON.stringify({ contract, size: -size, trigger_price: Number(tp), rule: direction === "long" ? 1 : 2, close: true }) });
-      if (sl) await api("/api/trade/price_orders", { method: "POST", body: JSON.stringify({ contract, size: -size, trigger_price: Number(sl), rule: direction === "long" ? 2 : 1, close: true }) });
+      if (tp) await api("/api/trade/price_orders", { method: "POST", body: JSON.stringify({ contract, size: -size, trigger_price: Number(tp), rule: direction === "long" ? 1 : 2, close: true, pos_margin_mode: extra.marginMode }) });
+      if (sl) await api("/api/trade/price_orders", { method: "POST", body: JSON.stringify({ contract, size: -size, trigger_price: Number(sl), rule: direction === "long" ? 2 : 1, close: true, pos_margin_mode: extra.marginMode }) });
       toast("止盈止损已提交");
     }
     loadTrade();
@@ -1432,9 +1436,11 @@ function initEvents() {
   $("#tradePositionsBody").addEventListener("click", (event) => {
     const button = event.target.closest("button");
     if (!button) return;
-    if (button.dataset.tradeClose) tradeRowAction("close", button.dataset.tradeClose, {});
-    else if (button.dataset.tradeAdd) tradeRowAction("add", button.dataset.tradeAdd, { direction: button.dataset.dir });
-    else if (button.dataset.tradeTp) tradeRowAction("tp", button.dataset.tradeTp, { size: button.dataset.size });
+    const { contract, dir: direction, size } = button.dataset;
+    const marginMode = button.closest("tr").dataset.marginMode || undefined;
+    if (button.hasAttribute("data-trade-close")) tradeRowAction("close", contract, { direction, marginMode });
+    else if (button.hasAttribute("data-trade-add")) tradeRowAction("add", contract, { direction, marginMode });
+    else if (button.hasAttribute("data-trade-tp")) tradeRowAction("tp", contract, { size, marginMode });
   });
   $("#tradeOrdersBody").addEventListener("click", (event) => {
     const button = event.target.closest("button");

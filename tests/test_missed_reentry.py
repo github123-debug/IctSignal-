@@ -20,13 +20,16 @@ class FakeExchange:
         self.last_price = "200"
         self.available = "1000"
         self.position_size = "0"
+        self.position_mode = {"position_mode": "dual_plus"}
         self.orders = {"entry-1": {"id": "entry-1", "size": "5", "left": "5", "status": "open"}}
         self.cancelled: list[str] = []
         self.placed: list[dict] = []
         self.stops: dict[str, dict] = {}
 
     async def get_account(self):
-        return {"mode": "single", "available": self.available}
+        if isinstance(self.position_mode, dict):
+            return {**self.position_mode, "available": self.available}
+        return {"mode": self.position_mode, "available": self.available}
 
     async def get_position(self, _contract):
         return {"contract": "HYPE_USDT", "size": self.position_size, "entry_price": "100"}
@@ -84,6 +87,23 @@ def _missed_state():
         "entry_filled_size": 0, "tp1_price": 90, "stop_price": 130,
         "take_profits": [90], "entry_min": 110, "entry_max": 120,
     }
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("split", "dual_plus"), ("分仓", "dual_plus"), ({"in_dual_mode": True}, "dual"),
+    ({"position_mode": "dual_plus", "in_dual_mode": False}, "dual_plus"),
+])
+def test_split_position_mode_is_distinct_from_hedge_mode(tmp_path, mode, expected):
+    store = SignalStore(tmp_path / "trades.sqlite3")
+    exchange = FakeExchange()
+    exchange.position_mode = mode
+    executor = ManagedTradeExecutor(_settings(), store, exchange)
+
+    result = asyncio.run(executor._mode_ok())
+
+    assert result is True
+    assert executor._position_mode == expected
+    store.close()
 
 
 def test_mark_price_tp1_cancels_unfilled_entry_and_marks_missed(tmp_path):
@@ -157,6 +177,7 @@ def test_explicit_reentry_creates_new_risk_sized_trade(tmp_path):
     assert new_trade["risk_budget_usdt"] == 50
     assert new_trade["requested_size"] == 33
     assert exchange.placed[0]["size"] == -33
+    assert exchange.placed[0]["pos_margin_mode"] == "cross"
     assert exchange.placed[0]["price"] == 115
     duplicate = asyncio.run(executor.execute("tg:10:101", intent))
     assert duplicate["duplicate"] is True
