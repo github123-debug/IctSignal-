@@ -1,6 +1,7 @@
 # Application dependencies
 fastapi>=0.115,<1
 httpx>=0.27,<1
+socksio>=1.0,<2
 python-dotenv>=1.0,<2
 python-socks[asyncio]>=2.4,<3
 telethon>=1.36,<2

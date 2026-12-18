@@ -131,18 +131,32 @@ def _normalize_contract(value: str | None) -> str:
 
 
 class LLMClient:
-    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 60.0) -> None:
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 120.0,
+                 *, proxy: str | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
-        self.client = httpx.AsyncClient(timeout=timeout)
+        self.timeout = float(timeout)
+        if self.timeout <= 0:
+            raise ValueError("LLM timeout must be positive")
+        self.proxy = proxy or None
+        request_timeout = httpx.Timeout(
+            self.timeout,
+            connect=min(15.0, self.timeout),
+        )
+        self.client = httpx.AsyncClient(timeout=request_timeout, proxy=self.proxy)
         self.last_usage: dict[str, Any] = {}
 
     async def close(self) -> None:
         await self.client.aclose()
 
     def runtime_info(self) -> dict[str, Any]:
-        return {"skill_version": skill_version(), "supported_actions": sorted(_ACTIONS)}
+        return {
+            "skill_version": skill_version(),
+            "supported_actions": sorted(_ACTIONS),
+            "timeout_seconds": self.timeout,
+            "proxy_configured": bool(self.proxy),
+        }
 
     async def classify(self, text: str, context: dict[str, Any] | None = None) -> TradeIntent:
         self.last_usage = {"skill_version": skill_version(), "model": self.model}
@@ -174,6 +188,8 @@ class LLMClient:
                 f"{self.base_url}/chat/completions", json=payload,
                 headers={"Authorization": f"Bearer {self.api_key}"},
             )
+        except httpx.ReadTimeout:
+            raise LLMError(f"LLM request timed out after {self.timeout:g} seconds") from None
         except httpx.HTTPError as exc:
             raise LLMError(f"LLM request failed: {exc.__class__.__name__}") from None
         if response.status_code >= 400:

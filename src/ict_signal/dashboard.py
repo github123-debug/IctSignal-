@@ -275,7 +275,13 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
                 settings.trading_api_secret, read_only=not settings.trading_enabled,
             )
         if settings.llm_configured:
-            llm_client = LLMClient(settings.llm_base_url, settings.llm_api_key, settings.llm_model)
+            llm_client = LLMClient(
+                settings.llm_base_url,
+                settings.llm_api_key,
+                settings.llm_model,
+                timeout=settings.llm_timeout_seconds,
+                proxy=settings.llm_proxy or None,
+            )
             executor = ManagedTradeExecutor(settings, store, data.trade_client) if data.trade_client else None
             data.trader = MessageTrader(settings, store, llm_client, executor,
                                         recognize_only=not settings.auto_trade_enabled or not settings.trading_enabled)

@@ -50,6 +50,8 @@ class Settings:
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
+    llm_timeout_seconds: int = 120
+    llm_proxy: str = ""
     auto_trade_enabled: bool = False
     auto_trade_real_enabled: bool = False
     auto_trade_size: float = 0.0
@@ -97,6 +99,10 @@ class Settings:
             llm_base_url=os.getenv("LLM_BASE_URL", "").strip().rstrip("/"),
             llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
             llm_model=os.getenv("LLM_MODEL", "").strip(),
+            llm_timeout_seconds=_optional_int("LLM_TIMEOUT_SECONDS", 120),
+            # Keep the existing local proxy setting working for LLM requests;
+            # LLM_PROXY takes precedence when both are present.
+            llm_proxy=(os.getenv("LLM_PROXY", "").strip() or os.getenv("TRADING_PROXY", "").strip()),
             auto_trade_enabled=_bool("AUTO_TRADE_ENABLED", False),
             auto_trade_real_enabled=_bool("AUTO_TRADE_REAL_ENABLED", False),
             auto_trade_size=_optional_float("AUTO_TRADE_SIZE", 0.0),
@@ -178,6 +184,12 @@ class Settings:
             raise ValueError("GATE_DEMO_BASE_URL must use Gate TestNet")
         if self.gate_real_base_url != "https://api.gateio.ws/api/v4":
             raise ValueError("GATE_REAL_BASE_URL must use Gate production")
+        if not 10 <= self.llm_timeout_seconds <= 600:
+            raise ValueError("LLM_TIMEOUT_SECONDS must be between 10 and 600")
+        if self.llm_proxy:
+            scheme = urlparse(self.llm_proxy).scheme.lower()
+            if scheme not in {"http", "https", "socks5", "socks4"}:
+                raise ValueError("LLM_PROXY must use the http, https, socks5 or socks4 scheme")
         if self.trading_enabled and not (self.trading_api_key and self.trading_api_secret):
             raise ValueError(
                 f"TRADING_ENABLED=true requires API key/secret for the {self.trading_env} environment"

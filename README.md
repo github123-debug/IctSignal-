@@ -167,9 +167,11 @@ AUTO_TRADE_ENABLED=false
 LLM_BASE_URL=               # OpenAI 兼容接口，如 https://api.deepseek.com/v1
 LLM_API_KEY=
 LLM_MODEL=
+LLM_TIMEOUT_SECONDS=120     # 单次识别最长等待时间，单位秒（10-600）
+LLM_PROXY=                  # 访问模型需要代理时填写，如 http://127.0.0.1:7890；未设置时兼容读取 TRADING_PROXY
 AUTO_TRADE_SIZE_MODE=message_margin # 消息中的保证金比例换算数量
 AUTO_TRADE_DEFAULT_MARGIN_USDT=50   # 未明确张数/仓位比例时默认保证金
-AUTO_TRADE_SIZE=0           # 仅 fixed 模式使用备用张数
+AUTO_TRADE_SIZE=0           # fixed 模式固定保证金（USDT）
 AUTO_TRADE_LEVERAGE=100     # 消息未明确杠杆时的默认值
 AUTO_TRADE_MAX_LEVERAGE=100 # 本地上限，频道不能更改
 AUTO_TRADE_MAX_POSITION_PCT=10
@@ -184,7 +186,7 @@ AUTO_TRADE_MAX_POSITIONS=1
 
 Gate 还会按合约和当前风险档位限制最大杠杆。开仓前会读取交易所上限；未明确杠杆时，默认值会收敛到合约允许范围并用于张数计算，消息明确的超限杠杆则转人工核对，不会静默改写。
 
-示例「ETH 多单、100x、仓位5-10%、限价1620（价差3 USDT）、SL1590、TP1650/1680/1720」提取为 ETH_USDT、多、100倍、保证金占比下限5%、限价1620、止损1590与三个止盈价。消息参数优先，但超出本地上限就待核对，不能自行打开自动交易开关。`message_margin` 模式下，消息未给张数或仓位比例时，按 `AUTO_TRADE_DEFAULT_MARGIN_USDT` 使用默认保证金（默认50 USDT），不让模型猜测仓位。默认保证金超过可用余额、价格无效或换算张数低于合约最小值时转人工核对；`fixed` 模式仍使用固定张数。
+示例「ETH 多单、100x、仓位5-10%、限价1620（价差3 USDT）、SL1590、TP1650/1680/1720」提取为 ETH_USDT、多、100倍、保证金占比下限5%、限价1620、止损1590与三个止盈价。消息参数优先，但超出本地上限就待核对，不能自行打开自动交易开关。`message_margin` 模式下，消息未给张数或仓位比例时，按 `AUTO_TRADE_DEFAULT_MARGIN_USDT` 使用默认保证金（默认50 USDT），不让模型猜测仓位。默认保证金超过可用余额、价格无效或换算张数低于合约最小值时转人工核对；`fixed` 模式把 `AUTO_TRADE_SIZE` 作为固定保证金 USDT，忽略消息中的数量、仓位比例和重新进场风险预算，再按入场价、杠杆和 Gate 合约乘数换算张数。
 
 区间入场按频道确认的实时价格规则处理，区间上下沿不另扩展百分比：多单当前价在区间内或低于下沿时直接市价进场（区间下方视为更优价），高于上沿则不追价、转待核对；空单当前价在区间内或高于上沿时直接市价进场，低于下沿则不追价、转待核对。系统不会自行选区间端点或中间价。实时行情查询失败时不提交订单；会用实际入场价格重新计算张数并检查止损/止盈方向。
 

@@ -679,8 +679,27 @@ class ManagedTradeExecutor:
 
     async def _size(self, intent: TradeIntent, contract: dict, execution_price: Any = None,
                     *, risk_budget: Decimal | None = None) -> int | None:
+        mode = str(self._setting("auto_trade_size_mode", "message_margin"))
         explicit = _num(intent.size)
-        if risk_budget is not None:
+        if mode == "fixed":
+            # Fixed mode is a local USDT margin budget. Ignore message size,
+            # position_pct, and re-entry risk-budget overrides so the
+            # configured budget is authoritative.
+            margin = _num(self._setting("auto_trade_size", 0)) or Decimal(0)
+            if margin <= 0:
+                return None
+            account = await self._client_call("get_account")
+            available = _num(_row_value(account, "available", "available_balance", "available_margin", "balance", default=0), Decimal(0)) or Decimal(0)
+            if available <= 0 or margin > available:
+                return None
+            price = _num(execution_price, _num(intent.price))
+            quanto = _num(_row_value(contract, "quanto_multiplier", default=1), Decimal(1)) or Decimal(1)
+            requested_leverage = _num(intent.leverage, Decimal(self._setting("auto_trade_leverage", 100))) or Decimal(1)
+            max_leverage = Decimal(str(self._setting("auto_trade_max_leverage", 100)))
+            if requested_leverage > max_leverage or price is None or price <= 0 or quanto <= 0:
+                return None
+            value = _integer(margin * requested_leverage / (price * quanto))
+        elif risk_budget is not None:
             price = _num(execution_price, _num(intent.price))
             stop = _num(intent.sl)
             quanto = _num(_row_value(contract, "quanto_multiplier"))
@@ -701,35 +720,28 @@ class ManagedTradeExecutor:
             value = int(explicit)
         else:
             pct = _num(intent.position_pct)
-            mode = str(self._setting("auto_trade_size_mode", "message_margin"))
-            if pct is None and mode == "fixed":
-                fallback = _num(self._setting("auto_trade_size", 0)) or Decimal(0)
-                if fallback <= 0 or fallback != fallback.to_integral_value():
+            account = await self._client_call("get_account")
+            available = _num(_row_value(account, "available", "available_balance", "available_margin", "balance", default=0), Decimal(0)) or Decimal(0)
+            if available <= 0:
+                return None
+            if pct is None:
+                margin = Decimal(str(self._setting("auto_trade_default_margin_usdt", 50)))
+                if margin <= 0 or margin > available:
                     return None
-                value = int(fallback)
             else:
-                account = await self._client_call("get_account")
-                available = _num(_row_value(account, "available", "available_balance", "available_margin", "balance", default=0), Decimal(0)) or Decimal(0)
-                if available <= 0:
+                if pct <= 0 or pct > Decimal(str(self._setting("auto_trade_max_position_pct", 10))):
                     return None
-                if pct is None:
-                    margin = Decimal(str(self._setting("auto_trade_default_margin_usdt", 50)))
-                    if margin <= 0 or margin > available:
-                        return None
-                else:
-                    if pct <= 0 or pct > Decimal(str(self._setting("auto_trade_max_position_pct", 10))):
-                        return None
-                    # If the model provides a range, position_pct is its lower end.
-                    margin = available * pct / Decimal(100)
-                price = _num(execution_price, _num(intent.price))
-                quanto = _num(_row_value(contract, "quanto_multiplier", default=1), Decimal(1)) or Decimal(1)
-                requested_leverage = _num(intent.leverage, Decimal(self._setting("auto_trade_leverage", 100))) or Decimal(1)
-                max_leverage = Decimal(str(self._setting("auto_trade_max_leverage", 100)))
-                if requested_leverage > max_leverage:
-                    return None
-                if price is None or price <= 0 or quanto <= 0:
-                    return None
-                value = _integer(margin * requested_leverage / (price * quanto))
+                # If the model provides a range, position_pct is its lower end.
+                margin = available * pct / Decimal(100)
+            price = _num(execution_price, _num(intent.price))
+            quanto = _num(_row_value(contract, "quanto_multiplier", default=1), Decimal(1)) or Decimal(1)
+            requested_leverage = _num(intent.leverage, Decimal(self._setting("auto_trade_leverage", 100))) or Decimal(1)
+            max_leverage = Decimal(str(self._setting("auto_trade_max_leverage", 100)))
+            if requested_leverage > max_leverage:
+                return None
+            if price is None or price <= 0 or quanto <= 0:
+                return None
+            value = _integer(margin * requested_leverage / (price * quanto))
         min_raw = _num(_row_value(contract, "order_size_min", default=1), Decimal(1)) or Decimal(1)
         max_raw = _num(_row_value(contract, "order_size_max", default=10**18), Decimal(10**18)) or Decimal(10**18)
         minimum = int(min_raw.to_integral_value(rounding="ROUND_CEILING"))

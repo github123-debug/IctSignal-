@@ -19,13 +19,13 @@ _TRADE_FIELDS = (
     "take_profits", "tp1_filled", "error", "pending_order_id",
     "pending_action", "pending_reduce_size", "pending_submitted_at", "pending_order_status",
     "pending_order_left", "previous_size",
-    "lifecycle", "breakeven_done", "last_processed_reply_id", "tp_level_reached", "margin_mode",
+    "lifecycle", "breakeven_done", "last_processed_reply_id", "tp_level_reached", "margin_mode", "position_mode",
     "first_reduce_done", "second_reduce_done", "initial_position_size", "pending_reduce_stage",
     "price", "entry_min", "entry_max", "order_type", "reentry_of", "notify_count", "risk_budget_usdt",
     "alias_message_ids", "signal_code", "source_text",
 )
 _POSITION_FIELDS = ("contract", "size", "entry_price", "mark_price", "mode", "error",
-                    "pos_margin_mode", "leverage", "cross_leverage_limit")
+                    "pos_margin_mode", "margin_mode", "position_mode", "leverage", "cross_leverage_limit")
 _MESSAGE_FIELDS = ("message_id", "reply_to_message_id", "sent_ts", "edited_ts", "sender_id", "sender_name", "text")
 
 

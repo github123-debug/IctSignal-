@@ -103,6 +103,24 @@ def settings():
     )
 
 
+def test_fixed_mode_uses_configured_usdt_and_ignores_message_size_and_pct(tmp_path):
+    store = SignalStore(tmp_path / "fixed.sqlite3")
+    exchange = DualExchange(dual_leg())
+    config = settings()
+    config.auto_trade_size_mode = "fixed"
+    config.auto_trade_size = 50
+    executor = ManagedTradeExecutor(config, store, exchange)
+    intent = TradeIntent(is_trading=True, action="open", contract="HYPE_USDT", direction="long",
+                         confidence=1, price=100, leverage=10, size=999, position_pct=1)
+    contract = {"quanto_multiplier": "0.1", "order_size_min": 1, "order_size_max": 100000}
+
+    size = asyncio.run(executor._size(intent, contract))
+
+    # 50 USDT margin * 10x / (100 price * 0.1 multiplier) = 50 contracts.
+    assert size == 50
+    store.close()
+
+
 def dual_leg(contract="HYPE_USDT", long_size="0", short_size="0", *, leverage="0"):
     return [
         {"contract": contract, "mode": "dual_long", "size": long_size,
