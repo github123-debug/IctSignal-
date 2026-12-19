@@ -522,17 +522,18 @@ class TelegramGroupListener:
         raw = self.settings.tg_listen_chat.strip()
         target: Any = int(raw) if NUMERIC_CHAT.match(raw) else raw
         try:
-            return await client.get_entity(target)
+            resolved = await client.get_entity(target)
+            if not isinstance(target, int) or self._peer_id(resolved) == target:
+                return resolved
+            raise ValueError("Telegram 返回的会话 ID 与监听目标不一致")
         except Exception as direct_error:
-            wanted = raw.lstrip("-")
             try:
                 async for dialog in client.iter_dialogs(limit=300):
                     entity = dialog.entity
-                    if str(dialog.id) == raw or str(
-                        getattr(entity, "id", "")
-                    ) == wanted:
-                        return entity
-                    if getattr(entity, "title", None) == raw:
+                    if isinstance(target, int):
+                        if dialog.id == target and self._peer_id(entity) == target:
+                            return entity
+                    elif getattr(entity, "title", None) == raw:
                         return entity
             except Exception:
                 LOGGER.debug("dialog scan failed", exc_info=True)

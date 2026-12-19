@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -60,7 +61,6 @@ class Settings:
     auto_trade_default_margin_usdt: float = 50.0
     auto_trade_tp_pct: float = 0.0
     auto_trade_sl_pct: float = 0.0
-    auto_trade_sl_pct: float = 0.0
     auto_trade_max_positions: int = 1
     auto_trade_size_mode: str = "message_margin"
     auto_trade_max_leverage: int = 100
@@ -70,6 +70,18 @@ class Settings:
     auto_trade_monitor_seconds: int = 3
     auto_trade_reduce_timeout_seconds: int = 30
     log_level: str = "INFO"
+
+    def __post_init__(self) -> None:
+        # Resolve Web K channel links once so every consumer uses the same peer ID.
+        target = self.tg_listen_chat.strip()
+        if "://" in target:
+            match = re.fullmatch(r"https://web\.telegram\.org/k/#-([1-9][0-9]{0,11})", target)
+            if not match:
+                raise ValueError("TG_LISTEN_CHAT 只支持 Telegram Web K 频道链接、数字 ID 或用户名")
+            from telethon import types, utils
+
+            target = str(utils.get_peer_id(types.PeerChannel(int(match.group(1)))))
+        object.__setattr__(self, "tg_listen_chat", target)
 
     @classmethod
     def from_env(cls, env_file: str | Path = ".env") -> "Settings":

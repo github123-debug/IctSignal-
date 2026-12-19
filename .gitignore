@@ -6,6 +6,12 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
+*.sqlite3
+*.sqlite3-*
+*.session
+*.session-*
+.preview-history/
+pytest-of-*/
 data/
 dist/
 build/

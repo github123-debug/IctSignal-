@@ -9,10 +9,16 @@ from typing import Any
 
 from .config import Settings
 from .llm import LLMError
+from .trade_records import explicit_reentry
 from .trading import explain_trading_error
 from .storage import SignalStore
 
 STALE_MESSAGE_WINDOW_MS = 300_000
+
+
+def _expired(event_ts: int) -> bool:
+    now = int(time.time() * 1000)
+    return now - event_ts > STALE_MESSAGE_WINDOW_MS or event_ts > now + 60_000
 
 
 class MessageTrader:
@@ -103,8 +109,13 @@ class MessageTrader:
         for _ in range(16):
             if not original or original["message_id"] in seen:
                 break
-            chain_text.append(str(original.get("text") or ""))
+            parent_text = str(original.get("text") or "")
+            chain_text.append(parent_text)
             target = target or targets.get(int(original["message_id"]))
+            # A numbered signal can itself reply to an older trade. Never inherit
+            # that ancestor's position if the nearer signal was not executed.
+            if target is not None or self._signal_code(parent_text):
+                break
             seen.add(original["message_id"])
             parent = original.get("reply_to_message_id")
             if not parent:
@@ -142,6 +153,11 @@ class MessageTrader:
                     target = symbol_matches[0]
 
         if target is not None:
+            current_code = self._signal_code(message_text)
+            target_code = target.get("signal_code") or self._signal_code(str(target.get("source_text") or ""))
+            if current_code and current_code != target_code and not explicit_reentry(message_text):
+                context["reply_context_complete"] = False
+                return
             refresh = getattr(getattr(self, "executor", None), "refresh_reply_target", None)
             if callable(refresh):
                 try:
@@ -190,9 +206,8 @@ class MessageTrader:
         sent_ts = message.get("sent_ts")
         if not text or type(chat_id) is not int or type(message_id) is not int or not sent_ts:
             return {"status": "skipped", "reason": "invalid_message"}
-        now = int(time.time() * 1000)
         event_ts = message.get("edited_ts") or sent_ts
-        if event_ts < self._baseline_ms or now - event_ts > STALE_MESSAGE_WINDOW_MS or event_ts > now + 60_000:
+        if event_ts < self._baseline_ms or _expired(event_ts):
             return {"status": "skipped", "reason": "historical_or_stale"}
         if message.get("edited_ts") and not message.get("reply_to_message_id"):
             return {"status": "skipped", "reason": "edited_opening"}
@@ -200,6 +215,8 @@ class MessageTrader:
             if chat_id != int(self.settings.tg_listen_chat):
                 return {"status": "skipped", "reason": "other_channel"}
         async with self._lock:
+            if _expired(event_ts):
+                return {"status": "skipped", "reason": "historical_or_stale"}
             env = getattr(self.settings, "trading_scope", self.settings.trading_env)
             claimed = self.store.claim_agent_message(env, chat_id, message_id)
             if not claimed and not message.get("edited_ts"):
@@ -244,7 +261,10 @@ class MessageTrader:
                 else:
                     async with self._execution_lock:
                         await self.executor.reconcile()
-                        result = await self.executor.execute(f"tg:{chat_id}:{message_id}", intent)
+                        if _expired(event_ts):
+                            result = {"status": "review", "reason": "消息在等待识别或账户核对期间已过期，未执行"}
+                        else:
+                            result = await self.executor.execute(f"tg:{chat_id}:{message_id}", intent)
                 if result.get("status") == "success":
                     self._traded += 1
                 if result.get("status") in {"success", "pending", "open", "closed", "cancelled", "identified", "missed"}:

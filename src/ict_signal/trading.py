@@ -167,7 +167,8 @@ class GateFuturesClient:
         for attempt in range(attempts):
             try:
                 response = await self.client.request(
-                    method, url, headers={**self._headers(method, signed_path, body), **(extra_headers or {})}, content=body or None
+                    method, url, headers={**self._headers(method, signed_path, body), **(extra_headers or {})},
+                    content=body or None, follow_redirects=False,
                 )
                 if response.status_code in {429, 500, 502, 503, 504} and retry and attempt < attempts - 1:
                     last_error = RuntimeError(f"HTTP {response.status_code}")
@@ -179,7 +180,7 @@ class GateFuturesClient:
                         payload = response.json()
                     except ValueError:
                         payload = None
-                if response.status_code >= 400:
+                if not response.is_success:
                     label = message = ""
                     if isinstance(payload, dict):
                         label = str(payload.get("label") or "")
@@ -192,12 +193,25 @@ class GateFuturesClient:
                         detail += '；请检查 Key 是否有效，以及是否属于当前模拟盘/真实盘环境'
                     elif label in {'IP_FORBIDDEN', 'FORBIDDEN', 'READ_ONLY'}:
                         detail += '；请检查 API 权限与 IP 白名单'
+                    unknown = method != "GET" and (
+                        response.status_code < 400 or response.status_code == 408 or response.status_code >= 500
+                    )
+                    outcome = "Gate 写入结果未知，请先核对交易所记录" if unknown else "Gate rejected"
                     raise TradingError(
-                        f"Gate rejected {method} {path} (HTTP {response.status_code}) {detail}".rstrip(),
-                        unknown=method != "GET" and response.status_code >= 500,
+                        f"{outcome} {method} {path} (HTTP {response.status_code}) {detail}".rstrip(),
+                        unknown=unknown,
                         label=label,
                         retryable=method == "GET" and response.status_code in {429, 500, 502, 503, 504},
                     )
+                if method == "POST" and path in {"/futures/usdt/orders", "/futures/usdt/price_orders"}:
+                    # A successful HTTP status alone cannot identify the order for reconciliation.
+                    order_id = payload.get("id") if isinstance(payload, dict) else None
+                    if not (type(order_id) is int and order_id > 0 or
+                            isinstance(order_id, str) and re.fullmatch(r"[1-9][0-9]*", order_id)):
+                        raise TradingError(
+                            "Gate 下单回执缺少有效订单号，结果未知，请先核对交易所记录",
+                            unknown=True, label="INVALID_ORDER_ACK",
+                        )
                 return payload
             except TradingError:
                 raise
