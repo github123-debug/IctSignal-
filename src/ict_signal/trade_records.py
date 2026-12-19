@@ -146,7 +146,8 @@ def trade_record_view(row: dict, decision: dict | None, managed: dict | None) ->
         view['breakeven_done'] = bool(managed.get('breakeven_done'))
         view['first_reduce_done'] = bool(managed.get('first_reduce_done'))
         view['second_reduce_done'] = bool(managed.get('second_reduce_done'))
-        for key in ('notify_count', 'reentry_of', 'sizing_mode', 'risk_budget_usdt'):
+        for key in ('notify_count', 'reentry_of', 'sizing_mode', 'risk_budget_usdt',
+                    'size_mode', 'margin_usdt', 'estimated_margin_usdt'):
             if key in managed:
                 view[key] = managed[key]
         if managed.get('reentry_of'):

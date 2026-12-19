@@ -678,28 +678,35 @@ class ManagedTradeExecutor:
         return {"status": "review", "reason": reason}
 
     async def _size(self, intent: TradeIntent, contract: dict, execution_price: Any = None,
-                    *, risk_budget: Decimal | None = None) -> int | None:
+                    *, risk_budget: Decimal | None = None, state: dict | None = None) -> int | None:
         mode = str(self._setting("auto_trade_size_mode", "message_margin"))
         explicit = _num(intent.size)
         quanto = _num(_row_value(contract, "quanto_multiplier"))
         if quanto is None or quanto <= 0:
             raise TradingError("缺少有效的合约乘数，无法核实委托张数")
-        if mode == "fixed":
-            # Fixed mode is a local USDT margin budget. Ignore message size,
-            # position_pct, and re-entry risk-budget overrides so the
-            # configured budget is authoritative.
-            margin = _num(self._setting("auto_trade_size", 0)) or Decimal(0)
-            if margin <= 0:
+        margin = None
+        if mode in {"fixed", "fixed_margin"}:
+            margin = (_num(self._setting("auto_trade_fixed_margin_usdt", 5)) if mode == "fixed_margin"
+                      else _num(self._setting("auto_trade_size", 0)))
+            if margin is None or margin <= 0:
                 return None
             account = await self._client_call("get_account")
-            available = _num(_row_value(account, "available", "available_balance", "available_margin", "balance", default=0), Decimal(0)) or Decimal(0)
-            if available <= 0 or margin > available:
+            available = _num(_row_value(account, "available", "available_balance", "available_margin"))
+            if mode == "fixed" and available is None:
+                available = _num(_row_value(account, "balance"))
+            if available is None or margin > available:
+                if mode == "fixed_margin":
+                    raise TradingError(f"可用余额不足或无法读取，固定保证金需要 {margin:f} USDT")
                 return None
             price = _num(execution_price, _num(intent.price))
-            requested_leverage = _num(intent.leverage, Decimal(self._setting("auto_trade_leverage", 100))) or Decimal(1)
+            requested_leverage = _num(intent.leverage, Decimal(self._setting("auto_trade_leverage", 100)))
             max_leverage = Decimal(str(self._setting("auto_trade_max_leverage", 100)))
-            if requested_leverage > max_leverage or price is None or price <= 0 or quanto <= 0:
+            if not requested_leverage or not 0 < requested_leverage <= max_leverage or price is None or price <= 0:
                 return None
+            if mode == "fixed_margin":
+                cap = _exchange_leverage_max(contract)
+                if cap is not None and requested_leverage > cap:
+                    raise TradingError(f"杠杆超出交易所当前上限 {cap:g}x")
             value = _integer(margin * requested_leverage / (price * quanto))
         elif risk_budget is not None:
             price = _num(execution_price, _num(intent.price))
@@ -746,12 +753,22 @@ class ManagedTradeExecutor:
         max_raw = _num(_row_value(contract, "order_size_max", default=10**18), Decimal(10**18)) or Decimal(10**18)
         minimum = int(min_raw.to_integral_value(rounding="ROUND_CEILING"))
         maximum = int(max_raw.to_integral_value(rounding=ROUND_DOWN))
-        if value < minimum or value > maximum:
-            return None
         min_quote = _num(_row_value(contract, "order_size_min_quote"))
         price_value = _num(execution_price, _num(intent.price))
-        if min_quote and price_value and Decimal(value) * quanto * price_value < min_quote:
+        unit = quanto * price_value if price_value else None
+        if mode == "fixed_margin":
+            quote_size = int((min_quote / unit).to_integral_value(rounding=ROUND_CEILING)) if min_quote else 0
+            required = max(1, minimum, quote_size)
+            if value < required:
+                reason = "低于合约最小张数" if value < minimum else "低于合约最小名义价值"
+                needed = (required * unit / requested_leverage).quantize(Decimal("0.00000001"), rounding=ROUND_CEILING)
+                raise TradingError(f"{reason}，至少 {required} 张，所需最少保证金 {needed:f} USDT")
+        if value < minimum or value > maximum or (min_quote and unit and value * unit < min_quote):
             return None
+        if state is not None and unit:
+            estimated = value * unit / Decimal(state["leverage"])
+            state["margin_usdt"] = float(margin if margin is not None else estimated)
+            state["estimated_margin_usdt"] = float(estimated)
         return value
 
     async def _mode_ok(self) -> bool:
@@ -874,12 +891,16 @@ class ManagedTradeExecutor:
 
     async def _open(self, fingerprint: str, intent: TradeIntent, *, reentry_of: str | None = None) -> dict:
         state = self._state_for(fingerprint, intent)
+        mode = str(self._setting("auto_trade_size_mode", "message_margin"))
+        state["size_mode"] = mode
         if reentry_of:
-            state.update(reentry_of=reentry_of, sizing_mode="stop_risk",
-                         risk_budget_usdt=float(self._setting("auto_trade_default_margin_usdt", 50)))
+            state["reentry_of"] = reentry_of
+            if mode == "message_margin":
+                state.update(sizing_mode="stop_risk",
+                             risk_budget_usdt=float(self._setting("auto_trade_default_margin_usdt", 50)))
         leverage_explicit = intent.leverage is not None
         major_asset = intent.contract in {'BTC_USDT', 'ETH_USDT'}
-        if major_asset and intent.leverage is None:
+        if mode != "fixed_margin" and major_asset and intent.leverage is None:
             intent = replace(intent, leverage=int(self._setting('auto_trade_default_major_leverage', 100)))
         if str(intent.order_type or '').lower() == 'market' and intent.price is not None and intent.price_tolerance is not None:
             try:
@@ -930,6 +951,10 @@ class ManagedTradeExecutor:
                 state['execution_price'] = float(entry_price)
         if intent.direction not in {"long", "short"}:
             return self._review(state, "缺少有效方向")
+        if mode == "fixed_margin" and intent.leverage is not None:
+            leverage_value = _num(intent.leverage)
+            if not leverage_value or leverage_value != leverage_value.to_integral_value():
+                return self._review(state, "杠杆必须为正整数")
         requested_leverage = int(intent.leverage or self._setting("auto_trade_leverage", 100))
         if requested_leverage < 1 or requested_leverage > int(self._setting("auto_trade_max_leverage", 100)):
             return self._review(state, "杠杆超出配置上限")
@@ -941,7 +966,7 @@ class ManagedTradeExecutor:
         entry_level = _num(intent.price)
         if entry_level is None or entry_level <= 0 or stop is None or stop <= 0:
             return self._review(state, "入场价和止损价必须是有效正数")
-        if intent.position_pct is not None or intent.position_pct_max is not None:
+        if mode != "fixed_margin" and (intent.position_pct is not None or intent.position_pct_max is not None):
             lower_pct = _num(intent.position_pct)
             upper_pct = _num(intent.position_pct_max) if intent.position_pct_max is not None else lower_pct
             limit = Decimal(str(self._setting("auto_trade_max_position_pct", 10)))
@@ -975,7 +1000,7 @@ class ManagedTradeExecutor:
                 return self._review(state, "该合约已有持仓，不能将人工或其他频道持仓自动纳入管理")
             exchange_max = _exchange_leverage_max(contract_info, existing_position)
             if exchange_max is not None and requested_leverage > exchange_max:
-                if leverage_explicit:
+                if leverage_explicit or mode == "fixed_margin":
                     return self._review(
                         state,
                         f"{state['contract']} 杠杆 {requested_leverage}x 超出交易所当前上限 {int(exchange_max)}x",
@@ -1008,7 +1033,9 @@ class ManagedTradeExecutor:
             if len(active) >= int(self._setting("auto_trade_max_positions", 1)):
                 return self._review(state, "托管持仓已达到最大同时持仓数")
             risk_budget = _num(state.get("risk_budget_usdt")) if reentry_of else None
-            size = await self._size(intent, contract_info or {}, state.get("execution_price"), risk_budget=risk_budget)
+            state["leverage"] = requested_leverage
+            size = await self._size(intent, contract_info or {}, state.get("execution_price"),
+                                    risk_budget=risk_budget, state=state)
         except Exception as exc:
             if isinstance(exc, TradingError) and exc.label == "CONTRACT_NOT_FOUND":
                 environment = "模拟盘" if self.env == "demo" else "真实盘"
@@ -1028,7 +1055,6 @@ class ManagedTradeExecutor:
         state["source_position_pct"] = intent.position_pct
         state["source_position_pct_max"] = intent.position_pct_max
         state["source_leverage"] = intent.leverage
-        state["leverage"] = requested_leverage
         state["order_type"] = str(intent.order_type or "limit").lower()
         tps = tuple(getattr(intent, "take_profits", ()) or ())
         tp1 = _num(tps[0]) if tps else _num(intent.tp)

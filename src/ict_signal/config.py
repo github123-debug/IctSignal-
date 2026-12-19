@@ -63,6 +63,7 @@ class Settings:
     auto_trade_sl_pct: float = 0.0
     auto_trade_max_positions: int = 1
     auto_trade_size_mode: str = "message_margin"
+    auto_trade_fixed_margin_usdt: float = 5.0
     auto_trade_max_leverage: int = 100
     auto_trade_max_position_pct: float = 10.0
     auto_trade_min_confidence: float = 0.9
@@ -125,6 +126,7 @@ class Settings:
             auto_trade_sl_pct=_optional_float("AUTO_TRADE_SL_PCT", 0.0),
             auto_trade_max_positions=_optional_int("AUTO_TRADE_MAX_POSITIONS", 1),
             auto_trade_size_mode=os.getenv("AUTO_TRADE_SIZE_MODE", "message_margin").strip(),
+            auto_trade_fixed_margin_usdt=_optional_float("AUTO_TRADE_FIXED_MARGIN_USDT", 5.0),
             auto_trade_max_leverage=_optional_int("AUTO_TRADE_MAX_LEVERAGE", 100),
             auto_trade_max_position_pct=_optional_float("AUTO_TRADE_MAX_POSITION_PCT", 10.0),
             auto_trade_min_confidence=_optional_float("AUTO_TRADE_MIN_CONFIDENCE", 0.9),
@@ -206,8 +208,10 @@ class Settings:
             raise ValueError(
                 f"TRADING_ENABLED=true requires API key/secret for the {self.trading_env} environment"
             )
-        if self.auto_trade_size_mode not in {"message_margin", "fixed"}:
-            raise ValueError("AUTO_TRADE_SIZE_MODE must be message_margin or fixed")
+        if self.auto_trade_size_mode not in {"message_margin", "fixed", "fixed_margin"}:
+            raise ValueError("AUTO_TRADE_SIZE_MODE 必须为 message_margin、fixed 或 fixed_margin")
+        if not math.isfinite(self.auto_trade_fixed_margin_usdt) or self.auto_trade_fixed_margin_usdt <= 0:
+            raise ValueError("AUTO_TRADE_FIXED_MARGIN_USDT 必须为大于 0 的有限数值")
         if not 1 <= self.auto_trade_default_major_leverage <= self.auto_trade_max_leverage:
             raise ValueError("AUTO_TRADE_DEFAULT_MAJOR_LEVERAGE exceeds local leverage cap")
         if not 1 <= self.auto_trade_max_leverage <= 100:

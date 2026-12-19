@@ -51,6 +51,8 @@ const configLabels = {
   trading_env: "交易环境",
   trading_api_configured: "交易 API 凭据",
   auto_trade_size_mode: "跟单仓位模式",
+  auto_trade_fixed_margin_usdt: "固定保证金（fixed_margin）",
+  auto_trade_size: "旧版固定保证金（fixed）",
   auto_trade_leverage: "默认跟单杠杆",
   auto_trade_default_margin_usdt: "缺少仓位时默认保证金",
   auto_trade_max_leverage: "最大跟单杠杆",
@@ -126,8 +128,8 @@ function configValue(key, value) {
     return { text: value ? "开启" : "关闭", className: value ? "is-ok" : "is-warn" };
   }
   if (key === "trading_env") return { text: value === "real" ? "真实" : "模拟", className: value === "real" ? "is-warn" : "is-ok" };
-  if (key === "auto_trade_default_margin_usdt") return { text: `${fmtMoney(value)} USDT`, className: "" };
-  if (key === "auto_trade_leverage") return { text: `${value}x`, className: "" };
+  if (["auto_trade_default_margin_usdt", "auto_trade_fixed_margin_usdt", "auto_trade_size"].includes(key)) return { text: `${fmtMoney(value)} USDT`, className: "" };
+  if (["auto_trade_leverage", "auto_trade_max_leverage"].includes(key)) return { text: `${value}x`, className: "" };
   return { text: String(value ?? "--"), className: "" };
 }
 

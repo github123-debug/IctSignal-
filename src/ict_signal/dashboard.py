@@ -81,6 +81,8 @@ class DashboardData:
             "auto_trade_enabled": settings.auto_trade_enabled,
             "auto_trade_real_enabled": settings.auto_trade_real_enabled,
             "auto_trade_size_mode": settings.auto_trade_size_mode,
+            "auto_trade_fixed_margin_usdt": settings.auto_trade_fixed_margin_usdt,
+            "auto_trade_size": settings.auto_trade_size,
             "auto_trade_leverage": settings.auto_trade_leverage,
             "auto_trade_default_margin_usdt": settings.auto_trade_default_margin_usdt,
             "auto_trade_max_leverage": settings.auto_trade_max_leverage,
@@ -102,6 +104,8 @@ class DashboardData:
             "llm_configured": settings.llm_configured,
             "llm_model": settings.llm_model or "",
             "auto_trade": {
+                "size_mode": settings.auto_trade_size_mode,
+                "fixed_margin_usdt": settings.auto_trade_fixed_margin_usdt,
                 "size": settings.auto_trade_size,
                 "leverage": settings.auto_trade_leverage,
                 "default_margin_usdt": settings.auto_trade_default_margin_usdt,
