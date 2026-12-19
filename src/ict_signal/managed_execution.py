@@ -1791,6 +1791,24 @@ class ManagedTradeExecutor:
         return {"status": "success", "state": state}
 
     # ------------------------------------------------------------- reconcile
+    async def check_open_stops(self) -> None:
+        async with self._lock:
+            for state in self.store.managed_trades(self.env):
+                if state.get("status") != "open":
+                    continue
+                try:
+                    position = await self._live_position(state["contract"], state["direction"])
+                    actual = _num(_position_value(position, "size"))
+                    if actual == 0:
+                        continue
+                    if (actual is None or actual != actual.to_integral_value()
+                            or _direction_from_size(actual) != state["direction"]):
+                        raise TradingError("无法确认托管仓位方向或张数")
+                    await self._ensure_stop_protection(state, abs(int(actual)))
+                except Exception as exc:
+                    state["sync_error"] = f"启动止损巡检失败，将继续核对: {type(exc).__name__}"
+                    self._save(state)
+
     async def reconcile(self) -> list[dict]:
         async with self._lock:
             return await self._reconcile()
@@ -2183,13 +2201,21 @@ class ManagedTradeExecutor:
 
         stop_id = state.get("stop_order_id")
         if stop_id:
-            stop = await self._client_call("get_price_order", str(stop_id), _contract=state["contract"])
+            try:
+                stop = await self._client_call("get_price_order", str(stop_id), _contract=state["contract"])
+            except TradingError as exc:
+                if exc.label not in {"ORDER_NOT_FOUND", "-2013"}:
+                    raise
+                stop = {"status": "cancelled", "finish_as": "cancelled"}
             if valid_stop(stop):
                 return True
-            if str(_row_value(stop, "finish_as", default="")).lower() == "succeeded":
+            finish = str(_row_value(stop, "finish_as", default="")).lower()
+            stop_status = str(_row_value(stop, "status", default="")).lower()
+            if finish == "succeeded":
                 return False  # A triggered stop may have a closing order still in flight.
-            if not matches_leg(stop):
-                # Do not cancel another leg's stop when repairing this position.
+            if (finish in {"expired", "cancelled", "canceled", "failed"}
+                    or stop_status in {"cancelled", "canceled", "expired"} or not matches_leg(stop)):
+                # Do not try to cancel a finished stop or a different leg's protection.
                 state["stop_order_id"] = None
                 stop_id = None
                 self._save(state)

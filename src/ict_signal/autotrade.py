@@ -50,7 +50,12 @@ class MessageTrader:
         }
 
     async def start(self) -> None:
-        if self.enabled and self._monitor_task is None:
+        if not self.enabled:
+            return
+        async with self._execution_lock:
+            if self._monitor_task is not None:
+                return
+            await self.executor.check_open_stops()
             self._monitor_task = asyncio.create_task(self._monitor(), name="managed-trade-monitor")
 
     async def stop(self) -> None:

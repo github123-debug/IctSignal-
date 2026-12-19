@@ -106,6 +106,12 @@ GATE_REAL_API_SECRET=
 
 如提示 `401 INVALID_KEY`，当前环境的 Key 未被接受：请核对 Key 是否有效及是否属于 `TRADING_ENV` 对应环境，不要把生产 Key 填进 `GATE_DEMO_*`。系统不会自动换环境试 Key。只需查看真实账户时，也应保持 `TRADING_ENABLED=false`、`AUTO_TRADE_ENABLED=false`。权限或 IP 错误按页面提示排查；读取失败显示错误，不把旧余额或零当作成功结果。
 
+### 止损与停机风险
+
+**自动跟单期间，监控台必须常驻。** 监控线程确认入场成交和实际持仓后，才向 Gate 补挂止损触发单。成交到补挂成功之间存在空档，停机期间新成交的仓位也可能没有止损。已挂单的仓位在停机期间只能依赖交易所现有的触发单，触发单到期后须等程序恢复才能自动补挂。启用交易和自动跟单时，监控台启动会立即巡检当前环境下所有 `open` 状态的托管持仓。如交易所数据不可读或提交结果不明确，请及时在 Gate 核对实际仓位与止损委托。
+
+新触发单的 `expiration` 设为 604800 秒（7 天）。[Gate 合约委托有效期说明](https://web3.gate.com/crypto-wiki/article/what-is-the-effective-duration-in-futures-trading-20260117)列出了 24 小时、7 天和长期有效。[Gate API v4](https://www.gate.com/docs/developers/apiv4/en/futures/#create-price-triggered-order) 说明该字段以秒计、超时即撤单，未列出数值上限或长期有效对应的参数值。请以交易所实际委托为准。
+
 ### 本地数据维护
 
 - 「群消息」页的“清空历史消息”只删除当前频道的本地消息；不删除频道在 Telegram 上的消息，不清交易信号表、交易审计或防重复记录。操作前输入 `清空历史消息`；监听器会暂停、清理后恢复。

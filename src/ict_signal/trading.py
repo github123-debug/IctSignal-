@@ -18,6 +18,10 @@ from .config import Settings
 from .storage import SignalStore
 
 
+# Gate 的合约说明列出 7 天有效期，API v4 未公布 expiration 的数值上限。
+PRICE_ORDER_EXPIRATION_SECONDS = 7 * 24 * 60 * 60
+
+
 class TradingError(RuntimeError):
     def __init__(self, message: str, *, unknown: bool = False, label: str = "", retryable: bool = False) -> None:
         super().__init__(message)
@@ -584,7 +588,7 @@ class GateFuturesClient:
                 "price_type": 0,
                 "price": str(trigger_price),
                 "rule": rule,
-                "expiration": 86400,
+                "expiration": PRICE_ORDER_EXPIRATION_SECONDS,
             },
         }
         if close and auto_size is None and not dual_partial_close:
