@@ -21,7 +21,7 @@ class DualExchange:
         self.leverage_changes = []
 
     async def get_account(self):
-        return {"position_mode": self.mode, "in_dual_mode": True, "available": "1000"}
+        return {"position_mode": self.mode, "in_dual_mode": True, "total": "1000", "unrealised_pnl": "0", "available": "1000"}
 
     async def get_position(self, contract):
         return [dict(row) for row in self.positions if row["contract"] == contract]

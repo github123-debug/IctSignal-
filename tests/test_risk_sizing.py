@@ -119,3 +119,32 @@ async def test_fixed_reentry(executor):
     assert result["state"]["requested_size"] == 35
     assert "risk_budget_usdt" not in result["state"]
     assert result["state"]["margin_usdt"] == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", ["1000", "600", "19.99"])
+async def test_percentage_uses_equity(executor, available):
+    executor.settings.auto_trade_size_mode = "message_margin"
+    executor.client.account.update(total="950", unrealised_pnl="50")
+    executor.client.available = available
+    result = await executor.execute("tg:10:1", signal(position_pct=2))
+    if available == "19.99":
+        assert result["status"] == "review" and "可用余额不足" in result["reason"]
+        assert not executor.client.placed
+    else:
+        assert result["status"] == "pending"
+        assert result["state"]["margin_usdt"] == 20
+        assert executor.client.placed[0]["size"] == -143
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("account", [
+    {"total": "100"}, {"unrealised_pnl": "1"}, {"total": "nan", "unrealised_pnl": "0"},
+    {"total": "100", "unrealised_pnl": "-100"}, {"total": "100", "unrealised_pnl": "-101"},
+])
+async def test_invalid_equity_rejected(executor, account):
+    executor.settings.auto_trade_size_mode = "message_margin"
+    executor.client.account = account
+    result = await executor.execute("tg:10:1", signal(position_pct=2))
+    assert result["status"] == "review" and "总权益" in result["reason"]
+    assert not executor.client.placed

@@ -55,6 +55,15 @@ def _row_value(row: Any, *names: str, default: Any = None) -> Any:
     return default
 
 
+def _account_equity(account: Any) -> Decimal:
+    """Gate 经典合约账户 total 不含持仓浮动盈亏。"""
+    balance = _num(_row_value(account, "total"))
+    unrealised = _num(_row_value(account, "unrealised_pnl"))
+    if balance is None or unrealised is None or balance + unrealised <= 0:
+        raise TradingError("无法读取有效账户总权益（total + unrealised_pnl），拒绝新增仓位")
+    return balance + unrealised
+
+
 def _position_value(position: Any, *names: str, default: Any = None) -> Any:
     if isinstance(position, list):
         return position[0] if position else default
@@ -730,8 +739,6 @@ class ManagedTradeExecutor:
             pct = _num(intent.position_pct)
             account = await self._client_call("get_account")
             available = _num(_row_value(account, "available", "available_balance", "available_margin", "balance", default=0), Decimal(0)) or Decimal(0)
-            if available <= 0:
-                return None
             if pct is None:
                 margin = Decimal(str(self._setting("auto_trade_default_margin_usdt", 50)))
                 if margin <= 0 or margin > available:
@@ -740,7 +747,10 @@ class ManagedTradeExecutor:
                 if pct <= 0 or pct > Decimal(str(self._setting("auto_trade_max_position_pct", 10))):
                     return None
                 # If the model provides a range, position_pct is its lower end.
-                margin = available * pct / Decimal(100)
+                margin = _account_equity(account) * pct / Decimal(100)
+                available = _num(_row_value(account, "available", "available_balance", "available_margin"))
+                if available is None or margin > available:
+                    raise TradingError(f"可用余额不足或无法读取，按账户总权益计算需保证金 {margin:f} USDT")
             price = _num(execution_price, _num(intent.price))
             requested_leverage = _num(intent.leverage, Decimal(self._setting("auto_trade_leverage", 100))) or Decimal(1)
             max_leverage = Decimal(str(self._setting("auto_trade_max_leverage", 100)))

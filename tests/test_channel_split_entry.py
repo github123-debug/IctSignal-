@@ -54,7 +54,7 @@ def test_channel_eth_short_places_cross_entry_and_protects_split_leg(tmp_path, s
 
         assert request.method == "GET", path
         if path == "accounts":
-            payload = {"available": "1000", "in_dual_mode": True, "mode": "dual", "position_mode": "dual_plus"}
+            payload = {"total": "1000", "unrealised_pnl": "0", "available": "1000", "in_dual_mode": True, "mode": "dual", "position_mode": "dual_plus"}
         elif path == "positions":
             payload = [{
                 "contract": "ETH_USDT", "mode": "dual_short", "pos_margin_mode": "cross",
