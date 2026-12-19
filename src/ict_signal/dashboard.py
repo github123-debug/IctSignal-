@@ -86,6 +86,8 @@ class DashboardData:
             "auto_trade_leverage": settings.auto_trade_leverage,
             "auto_trade_default_margin_usdt": settings.auto_trade_default_margin_usdt,
             "auto_trade_max_leverage": settings.auto_trade_max_leverage,
+            "auto_trade_max_total_risk_pct": settings.auto_trade_max_total_risk_pct,
+            "auto_trade_max_daily_loss_pct": settings.auto_trade_max_daily_loss_pct,
         }
 
     def trade_status(self) -> dict[str, Any]:
@@ -112,6 +114,8 @@ class DashboardData:
                 "tp_pct": settings.auto_trade_tp_pct,
                 "sl_pct": settings.auto_trade_sl_pct,
                 "max_positions": settings.auto_trade_max_positions,
+                "max_total_risk_pct": settings.auto_trade_max_total_risk_pct,
+                "max_daily_loss_pct": settings.auto_trade_max_daily_loss_pct,
             },
         }
 

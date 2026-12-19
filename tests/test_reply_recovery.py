@@ -33,7 +33,22 @@ class GateStub:
         self.unavailable = set()
 
     async def get_account(self):
-        return {"position_mode": "dual_plus", "available": "1000"}
+        return {"position_mode": "dual_plus", "available": "1000", "total": "1000", "unrealised_pnl": "0"}
+
+    async def get_account_book(self, start, end, **kwargs):
+        return []
+
+    async def get_personal_trades(self, start, end, **kwargs):
+        return []
+
+    async def get_orders(self, **kwargs):
+        return []
+
+    async def get_positions(self):
+        return []
+
+    async def get_price_orders(self, **kwargs):
+        return []
 
     async def get_contract(self, contract):
         return {"name": contract, "quanto_multiplier": "0.1", "order_size_min": 1,

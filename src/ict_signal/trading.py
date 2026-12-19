@@ -325,6 +325,16 @@ class GateFuturesClient:
                 raise
         return await self._request("GET", f"/futures/usdt/positions/{contract}", retry=True)
 
+    async def get_midnight_mark(self, contract: str, start: int) -> Any:
+        rows = await self._request("GET", "/futures/usdt/candlesticks", retry=True, params={
+            "contract": f"mark_{contract}", "interval": "1m", "from": start, "to": min(start + 59, int(time.time())),
+        })
+        if isinstance(rows, list):
+            for row in rows:
+                if str(row.get("t")) == str(start):
+                    return row.get("o")
+        raise TradingError(f"无法读取 {contract} UTC 零点标记价")
+
     async def get_ticker(self, contract: str) -> Any:
         rows = await self._request("GET", "/futures/usdt/tickers",
                                    params={"contract": contract}, retry=True)

@@ -23,6 +23,29 @@ class DualExchange:
     async def get_account(self):
         return {"position_mode": self.mode, "in_dual_mode": True, "total": "1000", "unrealised_pnl": "0", "available": "1000"}
 
+    async def get_account_book(self, start, end, **kwargs):
+        return []
+
+    async def get_personal_trades(self, start, end, **kwargs):
+        return []
+
+    async def get_orders(self, **kwargs):
+        return []
+
+    async def get_positions(self):
+        return [dict(row, pos_margin_mode="cross" if row.get("leverage") == "0" else "isolated")
+                for row in self.positions]
+
+    async def get_midnight_mark(self, contract, start):
+        return "100"
+
+    async def get_price_orders(self, **kwargs):
+        return [{"initial": {"contract": row["contract"], "auto_size": "close_" + row["mode"][5:],
+                             "reduce_only": True}, "pos_margin_mode": row["pos_margin_mode"],
+                 "trigger": {"price": "80" if row["mode"] == "dual_long" else "120",
+                             "rule": 2 if row["mode"] == "dual_long" else 1}}
+                for row in await self.get_positions() if int(row["size"])]
+
     async def get_position(self, contract):
         return [dict(row) for row in self.positions if row["contract"] == contract]
 

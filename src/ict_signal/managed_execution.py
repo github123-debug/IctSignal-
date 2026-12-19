@@ -9,6 +9,7 @@ from dataclasses import replace
 from decimal import Decimal, ROUND_DOWN, ROUND_CEILING, InvalidOperation
 from typing import Any, Awaitable, Callable
 
+from .account_risk import AccountRisk
 from .storage import SignalStore
 from .trading import GateFuturesClient, TradeIntent, TradingError, contract_name, explain_trading_error
 
@@ -686,8 +687,34 @@ class ManagedTradeExecutor:
             self._save(state)
         return {"status": "review", "reason": reason}
 
+    def _active_trades(self) -> list[dict]:
+        return [
+            row for row in self.store.managed_trades(self.env)
+            if row.get("status") in {"open", "pending", "unknown"}
+            or (row.get("status") == "review" and (
+                row.get("entry_order_id") or row.get("entry_orders")
+                or row.get("pending_order_id") or row.get("filled_size")
+            ))
+        ]
+
+    async def _risk_reason(self, state: dict, size: int, price, spec=None, account=None) -> str | None:
+        try:
+            contract = state["contract"]
+            if spec is None:
+                spec = await self._client_call("get_contract", contract)
+            if account is None:
+                account = await self._client_call("get_account")
+            risk = AccountRisk(self.client, self.settings, self._active_trades())
+            await risk.check(account, _account_equity(account), contract, spec, size, price, state.get("stop_price"))
+        except TradingError as exc:
+            return f"账户风险核对未通过：{exc}"
+        except Exception as exc:
+            return f"无法完整读取账户持仓、委托或当日账变，拒绝新增仓位（{type(exc).__name__}）"
+        return None
+
     async def _size(self, intent: TradeIntent, contract: dict, execution_price: Any = None,
-                    *, risk_budget: Decimal | None = None, state: dict | None = None) -> int | None:
+                    *, risk_budget: Decimal | None = None, state: dict | None = None,
+                    account: Any = None) -> int | None:
         mode = str(self._setting("auto_trade_size_mode", "message_margin"))
         explicit = _num(intent.size)
         quanto = _num(_row_value(contract, "quanto_multiplier"))
@@ -699,7 +726,8 @@ class ManagedTradeExecutor:
                       else _num(self._setting("auto_trade_size", 0)))
             if margin is None or margin <= 0:
                 return None
-            account = await self._client_call("get_account")
+            if account is None:
+                account = await self._client_call("get_account")
             available = _num(_row_value(account, "available", "available_balance", "available_margin"))
             if mode == "fixed" and available is None:
                 available = _num(_row_value(account, "balance"))
@@ -724,7 +752,8 @@ class ManagedTradeExecutor:
             if (risk_budget <= 0 or price is None or price <= 0 or stop is None or stop <= 0
                     or price == stop or leverage is None or leverage <= 0):
                 return None
-            account = await self._client_call("get_account")
+            if account is None:
+                account = await self._client_call("get_account")
             available = _num(_row_value(account, "available", "available_balance", "available_margin"))
             if available is None or available <= 0:
                 return None
@@ -737,7 +766,8 @@ class ManagedTradeExecutor:
             value = int(explicit)
         else:
             pct = _num(intent.position_pct)
-            account = await self._client_call("get_account")
+            if account is None:
+                account = await self._client_call("get_account")
             available = _num(_row_value(account, "available", "available_balance", "available_margin", "balance", default=0), Decimal(0)) or Decimal(0)
             if pct is None:
                 margin = Decimal(str(self._setting("auto_trade_default_margin_usdt", 50)))
@@ -1025,14 +1055,7 @@ class ManagedTradeExecutor:
                 intent = replace(intent, leverage=requested_leverage)
             # A pending order may fill after a restart or a lost acknowledgement.
             # A review raised before submission has no exposure to reserve.
-            active = [
-                row for row in self.store.managed_trades(self.env)
-                if row.get("status") in {"open", "pending", "unknown"}
-                or (row.get("status") == "review" and (
-                    row.get("entry_order_id") or row.get("entry_orders")
-                    or row.get("pending_order_id") or row.get("filled_size")
-                ))
-            ]
+            active = self._active_trades()
             for row in active:
                 if row.get("contract") != state["contract"] or row.get("margin_mode", "cross") != "cross":
                     continue
@@ -1047,8 +1070,9 @@ class ManagedTradeExecutor:
                 return self._review(state, "托管持仓已达到最大同时持仓数")
             risk_budget = _num(state.get("risk_budget_usdt")) if reentry_of else None
             state["leverage"] = requested_leverage
+            account = await self._client_call("get_account")
             size = await self._size(intent, contract_info or {}, state.get("execution_price"),
-                                    risk_budget=risk_budget, state=state)
+                                    risk_budget=risk_budget, state=state, account=account)
         except Exception as exc:
             if isinstance(exc, TradingError) and exc.label == "CONTRACT_NOT_FOUND":
                 environment = "模拟盘" if self.env == "demo" else "真实盘"
@@ -1056,6 +1080,9 @@ class ManagedTradeExecutor:
             return self._review(state, f"无法计算合约数量: {exc}")
         if not size:
             return self._review(state, "无法得到合法的整数合约数量")
+        reason = await self._risk_reason(state, size, entry_level, contract_info, account)
+        if reason:
+            return self._review(state, reason)
         state['price'] = float(intent.price) if intent.price is not None else None
         if state.get('entry_min') is None and intent.entry_min is not None:
             state['entry_min'] = float(intent.entry_min)
@@ -1527,6 +1554,16 @@ class ManagedTradeExecutor:
                 size = 1
         else:
             return {"status": "review", "reason": "加仓需明确正整数张数或当前仓位比例"}
+        try:
+            ticker = await self._client_call("get_ticker", state["contract"])
+            price = _num(_row_value(ticker, "last", "mark_price"))
+        except Exception:
+            price = None
+        if price is None or price <= 0:
+            return {"status": "review", "reason": "无法读取加仓参考价，拒绝加仓"}
+        reason = await self._risk_reason(state, size, price)
+        if reason:
+            return {"status": "review", "reason": reason}
         key = f"{operation_fingerprint}:add:{state['fingerprint']}:{size}"
         order_result, order = await self._operation(
             key, "add", state["contract"], {"size": size, "target": state["fingerprint"]},
@@ -1547,6 +1584,7 @@ class ManagedTradeExecutor:
         state["pending_order_id"] = str(order_id) if order_id else None
         state["requested_size"] = size
         state["previous_size"] = live_size
+        state["add_reference_price"] = float(price)
         self._save(state)
         return {"status": "pending", "state": state}
 

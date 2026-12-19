@@ -56,6 +56,8 @@ const configLabels = {
   auto_trade_leverage: "默认跟单杠杆",
   auto_trade_default_margin_usdt: "缺少仓位时默认保证金",
   auto_trade_max_leverage: "最大跟单杠杆",
+  auto_trade_max_total_risk_pct: "总止损风险上限",
+  auto_trade_max_daily_loss_pct: "当日亏损上限（UTC）",
   llm_configured: "LLM 凭据",
   auto_trade_enabled: "自动跟单",
   auto_trade_real_enabled: "真实环境自动跟单",
@@ -130,6 +132,7 @@ function configValue(key, value) {
   if (key === "trading_env") return { text: value === "real" ? "真实" : "模拟", className: value === "real" ? "is-warn" : "is-ok" };
   if (["auto_trade_default_margin_usdt", "auto_trade_fixed_margin_usdt", "auto_trade_size"].includes(key)) return { text: `${fmtMoney(value)} USDT`, className: "" };
   if (["auto_trade_leverage", "auto_trade_max_leverage"].includes(key)) return { text: `${value}x`, className: "" };
+  if (["auto_trade_max_total_risk_pct", "auto_trade_max_daily_loss_pct"].includes(key)) return { text: `${value}%`, className: "" };
   return { text: String(value ?? "--"), className: "" };
 }
 

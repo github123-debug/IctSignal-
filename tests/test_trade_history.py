@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import time
 from decimal import Decimal
 
@@ -10,7 +9,7 @@ from fastapi.testclient import TestClient
 from ict_signal.config import Settings
 from ict_signal.dashboard import create_app
 from ict_signal.storage import SignalStore
-from ict_signal.trade_history import _history_item, history_summary, source_order_map, sync_history
+from ict_signal.trade_history import _history_item, fetch_history, history_summary, source_order_map, sync_history
 
 
 def _store(tmp_path, *, status="open"):
@@ -55,6 +54,12 @@ class FakeGate:
     async def get_account_book(self, start, end, **kwargs):
         return [row for row in self.flows if start <= row["time"] < end]
 
+    async def get_account(self):
+        return {"user": 42}
+
+    async def close(self):
+        pass
+
 
 def test_source_mapping_uses_managed_order_and_targeted_followup(tmp_path):
     store = _store(tmp_path)
@@ -71,18 +76,23 @@ def test_sync_deduplicates_fills_and_computes_verified_net(tmp_path):
     now = int(time.time())
     store = _store(tmp_path)
     client = FakeGate(now)
+    client.trades.append(client.trades[0].copy())
+    client.flows.append(client.flows[-1].copy())
     result = asyncio.run(sync_history(store, client, env="demo", account_scope="gate:demo:42"))
     assert result["executions"] == 2
-    asyncio.run(sync_history(store, client, env="demo", account_scope="gate:demo:42"))
-    rows, total = store.trade_history_page("gate:demo:42", start_ts=now - 3600, end_ts=now + 1, page=1)
-    assert total == 2
+    assert result["cashflows"] == 4
+    payload = asyncio.run(fetch_history(client, store, env="demo", start_ts=now - 3600,
+                                        end_ts=now + 1, account_scope="gate:demo:42"))
+    rows, flows = payload["executions"], payload["cashflows"]
+    assert len(rows) == 2
+    assert store.trade_history_all("gate:demo:42", start_ts=now - 3600, end_ts=now + 1) == ([], [])
+    assert store.trade_history_sync_state("gate:demo:42")["status"] == "never"
     by_id = {row["trade_id"]: row for row in rows}
     assert by_id["501"]["action"] == "open"
     assert by_id["501"]["status"] == "verified"
     assert by_id["502"]["action"] == "reduce"
     assert by_id["502"]["realized_pnl"] == "5"
     assert by_id["502"]["status"] == "verified"
-    _, flows = store.trade_history_all("gate:demo:42", start_ts=now - 3600, end_ts=now + 1)
     funding = [row for row in flows if row["flow_type"] == "fund"]
     assert len(funding) == 1
     assert funding[0]["fingerprint"] == "tg:100:200"
@@ -123,25 +133,20 @@ def test_full_close_action_stays_distinct_from_partial_reduce():
 
 
 def test_history_routes_filter_summary_export_and_save_principal(tmp_path):
-    settings = Settings(database_path=tmp_path / "web.sqlite3", gate_demo_api_key="demo-key",
-                        gate_demo_api_secret="demo-secret")
+    settings = Settings(database_path=tmp_path / "web.sqlite3")
     app = create_app(settings, tmp_path)
     with TestClient(app) as client:
         data = app.state.dashboard
-        scope = "gate:demo:42"
-        fingerprint = hashlib.sha256(b"demo-key").hexdigest()
-        client.portal.call(data.store.bind_history_key, "demo", fingerprint, scope)
-        client.portal.call(data.store.upsert_trade_execution, scope, {
-            "trade_id": "501", "order_id": "1001", "contract": "BTC_USDT", "event_ts": time.time(),
-            "signed_size": "1", "close_size": "0", "price": "100", "fee": "-1",
-            "point_fee": "0", "direction": "long", "action": "open", "chat_id": 100,
-            "message_id": 200, "fingerprint": "tg:100:200", "realized_pnl": None,
-            "status": "verified", "raw": "{}",
-        })
+        gate = FakeGate(int(time.time()))
+        gate.trades = [dict(gate.trades[0], size="1", fee="1")]
+        gate.flows = [dict(gate.flows[0], change="-1")]
+        data.trade_client = gate
         response = client.get("/api/trade/history", params={"contract": "BTC_USDT"})
         assert response.status_code == 200
         assert response.json()["total"] == 1
+        assert client.get("/api/trade/history", params={"contract": "ETH_USDT"}).json()["total"] == 0
         summary = client.get("/api/trade/history/summary").json()
+        assert summary["account_scope"] == "gate:demo:42"
         assert summary["fees"] == "-1"
         saved = client.put("/api/trade/history/settings", json={"principal": "100"})
         assert saved.status_code == 200

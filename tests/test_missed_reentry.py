@@ -28,8 +28,23 @@ class FakeExchange:
 
     async def get_account(self):
         if isinstance(self.position_mode, dict):
-            return {**self.position_mode, "available": self.available}
-        return {"mode": self.position_mode, "available": self.available}
+            return {**self.position_mode, "available": self.available, "total": "1000", "unrealised_pnl": "0"}
+        return {"mode": self.position_mode, "available": self.available, "total": "1000", "unrealised_pnl": "0"}
+
+    async def get_account_book(self, start, end, **kwargs):
+        return []
+
+    async def get_personal_trades(self, start, end, **kwargs):
+        return []
+
+    async def get_orders(self, **kwargs):
+        return []
+
+    async def get_positions(self):
+        return []
+
+    async def get_price_orders(self, **kwargs):
+        return []
 
     async def get_position(self, _contract):
         return {"contract": "HYPE_USDT", "size": self.position_size, "entry_price": "100"}

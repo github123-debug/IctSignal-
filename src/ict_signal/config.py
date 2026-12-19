@@ -66,6 +66,8 @@ class Settings:
     auto_trade_fixed_margin_usdt: float = 5.0
     auto_trade_max_leverage: int = 100
     auto_trade_max_position_pct: float = 10.0
+    auto_trade_max_total_risk_pct: float = 15.0
+    auto_trade_max_daily_loss_pct: float = 10.0
     auto_trade_min_confidence: float = 0.9
     auto_trade_tp1_reduce_pct: float = 70.0
     auto_trade_monitor_seconds: int = 3
@@ -129,6 +131,8 @@ class Settings:
             auto_trade_fixed_margin_usdt=_optional_float("AUTO_TRADE_FIXED_MARGIN_USDT", 5.0),
             auto_trade_max_leverage=_optional_int("AUTO_TRADE_MAX_LEVERAGE", 100),
             auto_trade_max_position_pct=_optional_float("AUTO_TRADE_MAX_POSITION_PCT", 10.0),
+            auto_trade_max_total_risk_pct=_optional_float("AUTO_TRADE_MAX_TOTAL_RISK_PCT", 15.0),
+            auto_trade_max_daily_loss_pct=_optional_float("AUTO_TRADE_MAX_DAILY_LOSS_PCT", 10.0),
             auto_trade_min_confidence=_optional_float("AUTO_TRADE_MIN_CONFIDENCE", 0.9),
             auto_trade_tp1_reduce_pct=_optional_float("AUTO_TRADE_TP1_REDUCE_PCT", 70.0),
             auto_trade_monitor_seconds=_optional_int("AUTO_TRADE_MONITOR_SECONDS", 3),
@@ -222,6 +226,10 @@ class Settings:
             raise ValueError("AUTO_TRADE_DEFAULT_MARGIN_USDT must be a finite positive amount")
         if not 0 < self.auto_trade_max_position_pct <= 100:
             raise ValueError("AUTO_TRADE_MAX_POSITION_PCT must be in (0,100]")
+        if not 0 < self.auto_trade_max_total_risk_pct <= 100:
+            raise ValueError("AUTO_TRADE_MAX_TOTAL_RISK_PCT 必须在 (0, 100] 范围内")
+        if not 0 < self.auto_trade_max_daily_loss_pct <= 100:
+            raise ValueError("AUTO_TRADE_MAX_DAILY_LOSS_PCT 必须在 (0, 100] 范围内")
         if not 0 <= self.auto_trade_min_confidence <= 1:
             raise ValueError("AUTO_TRADE_MIN_CONFIDENCE must be between 0 and 1")
         if self.auto_trade_tp1_reduce_pct != 70:

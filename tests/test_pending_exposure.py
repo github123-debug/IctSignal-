@@ -18,7 +18,13 @@ def entry(contract="ETH_USDT", direction="long", leverage=10):
 @pytest.fixture
 def gate():
     client = AsyncMock()
-    client.get_account.return_value = {"position_mode": "dual_plus", "available": "500"}
+    client.get_account.return_value = {"position_mode": "dual_plus", "available": "500",
+                                       "total": "500", "unrealised_pnl": "0"}
+    client.get_account_book.return_value = []
+    client.get_personal_trades.return_value = []
+    client.get_positions.return_value = []
+    client.get_orders.return_value = []
+    client.get_price_orders.return_value = []
     client.get_position.return_value = []
     client.get_contract.return_value = {"quanto_multiplier": "0.01", "leverage_max": "100"}
     client.place_order.return_value = {"id": 101}

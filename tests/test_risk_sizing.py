@@ -1,11 +1,14 @@
+import time
 from dataclasses import replace
 
 import pytest
 
+from ict_signal.autotrade import MessageTrader
 from ict_signal.config import Settings
 from ict_signal.managed_execution import ManagedTradeExecutor
 from ict_signal.storage import SignalStore
 from ict_signal.trading import TradeIntent
+from test_dual_mode_execution import DualExchange, dual_leg, managed_state
 from test_missed_reentry import FakeExchange, _missed_state, _settings
 
 
@@ -14,20 +17,31 @@ class SizingExchange(FakeExchange):
         super().__init__("1395")
         self.available = "100"
         self.account = {"total": "100", "unrealised_pnl": "0"}
+        self.fills = []
+        self.midnight = "100"
         self.spec = {"quanto_multiplier": "0.01", "order_size_min": 1, "leverage_max": "100"}
         self.last_price = "1395"
         self.book = []
         self.positions = []
         self.pending = []
+        self.triggers = []
 
     async def get_account(self):
-        return {**await super().get_account(), **self.account}
+        return {"position_mode": "dual_plus", "available": self.available, **self.account}
+
+    async def get_personal_trades(self, start, end, **kwargs):
+        return self.fills
+
+    async def get_midnight_mark(self, contract, start):
+        return self.midnight
 
     async def get_contract(self, contract):
         return {"name": contract, **self.spec}
 
     async def get_account_book(self, start, end, **kwargs):
-        return self.book
+        assert start % 86400 == 0 and start <= int(time.time()) < end
+        offset = kwargs["offset"]
+        return self.book[offset:offset + kwargs["limit"]] if self.book is not None else None
 
     async def get_positions(self):
         return self.positions
@@ -36,7 +50,7 @@ class SizingExchange(FakeExchange):
         return self.pending
 
     async def get_price_orders(self, **kwargs):
-        return []
+        return self.triggers
 
 
 @pytest.fixture
@@ -159,4 +173,197 @@ async def test_entry_stop_required(executor, interval, stop, reason):
     intent = signal(sl=stop) if interval else signal(sl=stop, entry_min=None, entry_max=None)
     result = await executor.execute("tg:10:1", intent)
     assert result == {"status": "review", "reason": reason}
+    assert not executor.client.placed
+
+
+def test_risk_defaults_and_bounds():
+    settings = Settings()
+    assert settings.auto_trade_max_total_risk_pct == 15
+    assert settings.auto_trade_max_daily_loss_pct == 10
+    for key in ("auto_trade_max_total_risk_pct", "auto_trade_max_daily_loss_pct"):
+        for value in (0, -1, 101, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match=key.upper()):
+                replace(settings, **{key: value}).validate()
+
+
+def existing(executor, size=140, stop=90):
+    row = dict(managed_state("long", size), contract="BTC_USDT", stop_price=stop)
+    executor.store.save_managed_trade("demo", row)
+    executor.client.positions = [{"contract": "BTC_USDT", "size": str(size), "entry_price": "100"}]
+    return row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["fixed_margin", "message_margin"])
+async def test_risk_releases_after_close(executor, mode):
+    executor.settings.auto_trade_size_mode = mode
+    row = existing(executor)
+    intent = signal(position_pct=2)
+    result = await executor.execute("tg:10:1", intent)
+    assert result["status"] == "review" and "总止损风险" in result["reason"]
+    assert not executor.client.placed
+    executor.store.save_managed_trade("demo", dict(row, status="closed", filled_size=0))
+    executor.client.positions.clear()
+    assert (await executor.execute("tg:10:2", intent))["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_partial_fill_and_current_stop_count_once(executor):
+    row = existing(executor, size=15, stop=90)
+    row.update(status="pending", state="pending_entry", requested_size=115, entry_order_id="25",
+               entry_filled_size=15, price=100)
+    executor.store.save_managed_trade("demo", row)
+    executor.client.pending = [{"contract": "BTC_USDT", "size": "115", "price": "100", "left": "100", "id": 25}]
+    result = await executor.execute("tg:10:1", signal(sl=1405.01))
+    assert result["status"] == "review" and "总止损风险" in result["reason"]
+    # 15 * .01 * 10 + 100 * .01 * 10 + 35 * .01 * 10 = 15, exactly allowed.
+    assert (await executor.execute("tg:10:2", signal()))["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_reduced_size_and_moved_stop(executor):
+    row = existing(executor, size=10, stop=99)
+    row.update(initial_position_size=1500, requested_size=1500, entry_filled_size=1500)
+    executor.store.save_managed_trade("demo", row)
+    assert (await executor.execute("tg:10:1", signal()))["status"] == "pending"
+
+
+def flow(kind, amount):
+    return {"time": int(time.time()), "type": kind, "change": str(amount)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value,expected", [("0", "pending"), ("-0.00001", "review")])
+async def test_daily_loss_fees_funding_transfers_and_utc(executor, value, expected):
+    now = int(time.time())
+    executor.client.account.update(total="190", unrealised_pnl="20")
+    executor.client.book = [flow("dnw", "100"), flow("pnl", "-9"), flow("fee", "-0.5"),
+                            flow("fund", "-0.5"), flow("fund", value),
+                            dict(flow("fee", "-200"), time=now - now % 86400 - 1)]
+    executor.client.fills = [{"contract": "BTC_USDT", "create_time": now, "size": "100", "price": "100"},
+                             {"contract": "BTC_USDT", "create_time": now, "size": "-100", "price": "91"}]
+    result = await executor.execute("tg:10:1", signal())
+    assert result["status"] == expected
+    if expected == "review":
+        assert "当日已实现净亏损" in result["reason"] and not executor.client.placed
+
+
+@pytest.mark.asyncio
+async def test_carried_position_and_partial_close_at_midnight(executor):
+    existing(executor, size=50, stop=100)
+    executor.client.midnight = "110"
+    executor.client.account.update(total="79.9", unrealised_pnl="80")
+    executor.client.book = [flow("pnl", "-10"), flow("fee", "-0.1")]
+    executor.client.fills = [{"contract": "BTC_USDT", "create_time": int(time.time()), "size": "-50", "price": "80"}]
+    result = await executor.execute("tg:10:1", signal())
+    assert result["status"] == "review" and "起始权益 100" in result["reason"]
+
+
+@pytest.mark.asyncio
+async def test_daily_loss_pagination_and_reentry(executor):
+    old = dict(_missed_state(), contract="ETH_USDT", status="missed", state="missed",
+               stop_price=1405, tp1_price=1350, take_profits=[1350])
+    executor.store.save_managed_trade("demo", old)
+    executor.client.orders["entry-1"]["status"] = "cancelled"
+    executor.client.book = [dict(flow("fee", "-0.1"), id=i) for i in range(1, 121)]
+    intent = signal(action="reopen", target_fingerprint=old["fingerprint"], reentry_confirmed=True)
+    result = await executor.execute("tg:10:101", intent)
+    assert result["status"] == "review" and "当日" in result["reason"]
+    assert not executor.client.placed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("book", [None, [flow("fee", "bad")], [flow("fund", "-12")]])
+async def test_review_reason_reaches_channel(executor, book):
+    class Classifier:
+        last_usage = {}
+
+        async def classify(self, text, context):
+            return signal()
+
+    executor.client.book = book
+    executor.settings.tg_listen_chat = "10"
+    trader = MessageTrader(executor.settings, executor.store, Classifier(), executor)
+    now = int(time.time() * 1000)
+    trader._baseline_ms = now - 10
+    result = await trader.handle({"chat_id": 10, "message_id": 5, "sent_ts": now, "text": "ETH 空单 1395 止损 1405"})
+    assert result["status"] == "review" and "当日" in result["reason"]
+    assert executor.store.channel_trade_records("demo")[0]["reason"] == result["reason"]
+    assert not executor.client.placed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action,expected", [
+    ("open", "review"), ("add", "review"), ("reduce", "success"), ("close", "closed"), ("move_stop", "success"),
+])
+async def test_daily_limit_only_blocks_increased_exposure(executor, action, expected):
+    class LosingExchange(DualExchange):
+        async def get_account_book(self, start, end, **kwargs):
+            return [flow("fund", "-120")]
+
+    exchange = LosingExchange(dual_leg(short_size="4"))
+    row = managed_state("short", 4)
+    row["position_mode"] = "dual_plus"
+    executor.store.save_managed_trade("demo", row)
+    executor.client = exchange
+    if action == "open":
+        intent = signal(leverage=50)
+    else:
+        intent = TradeIntent(True, action, "HYPE_USDT", direction="short", size=1, confidence=1,
+                             sl=110 if action == "move_stop" else None, target_fingerprint=row["fingerprint"])
+    result = await executor.execute("tg:10:101", intent)
+    assert result["status"] == expected, result
+    if expected == "review":
+        assert "当日" in result["reason"] and not exchange.placed and not exchange.leverage_changes
+        assert executor.store.managed_trade_for_message("demo", 10, 100)["status"] == "open"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger_price", [None, "80"])
+async def test_mismatched_protection(executor, trigger_price):
+    row = existing(executor, size=2)
+    row["stop_order_id"] = "123"
+    executor.store.save_managed_trade("demo", row)
+    if trigger_price:
+        executor.client.triggers = [{
+            "id": 123, "pos_margin_mode": "cross",
+            "initial": {"contract": "BTC_USDT", "auto_size": "close_long", "reduce_only": True},
+            "trigger": {"rule": 2, "price": trigger_price},
+        }]
+    result = await executor.execute("tg:10:1", signal())
+    assert result["status"] == "review" and "止损" in result["reason"]
+    assert not executor.client.placed
+
+
+@pytest.mark.asyncio
+async def test_add_checks_combined_stop_risk_before_writing(executor):
+    executor.client = DualExchange(dual_leg(short_size="4"))
+    executor.settings.auto_trade_max_total_risk_pct = 0.9
+    row = managed_state("short", 4)
+    executor.store.save_managed_trade("demo", row)
+    intent = TradeIntent(True, "add", "HYPE_USDT", direction="short", size=1, confidence=1,
+                         target_fingerprint=row["fingerprint"])
+    result = await executor.execute("tg:10:101", intent)
+    assert result["status"] == "review" and "总止损风险" in result["reason"]
+    assert not executor.client.placed
+    assert executor.store.managed_trade_for_message("demo", 10, 100)["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_missing_midnight_mark_rejects_entry(executor):
+    existing(executor, size=1)
+    executor.client.midnight = None
+    result = await executor.execute("tg:10:1", signal())
+    assert result["status"] == "review" and "零点标记价" in result["reason"]
+    assert not executor.client.placed
+
+
+@pytest.mark.asyncio
+async def test_unfilled_order_reserves_risk(executor):
+    row = dict(managed_state("long", 0), contract="BTC_USDT", status="pending", state="pending_entry",
+               entry_order_id="21", price=100, stop_price=90, requested_size=140)
+    executor.store.save_managed_trade("demo", row)
+    executor.client.pending = [{"id": "21", "contract": "BTC_USDT", "size": 140, "left": 140, "price": 100}]
+    result = await executor.execute("tg:10:1", signal())
+    assert result["status"] == "review" and "总止损风险" in result["reason"]
     assert not executor.client.placed
