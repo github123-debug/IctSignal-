@@ -148,3 +148,15 @@ async def test_invalid_equity_rejected(executor, account):
     result = await executor.execute("tg:10:1", signal(position_pct=2))
     assert result["status"] == "review" and "总权益" in result["reason"]
     assert not executor.client.placed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interval", [True, False])
+@pytest.mark.parametrize("stop,reason", [
+    (None, "开仓缺少止损价，拒绝下单"), (1394, "止损价与入场方向不匹配"),
+])
+async def test_entry_stop_required(executor, interval, stop, reason):
+    intent = signal(sl=stop) if interval else signal(sl=stop, entry_min=None, entry_max=None)
+    result = await executor.execute("tg:10:1", intent)
+    assert result == {"status": "review", "reason": reason}
+    assert not executor.client.placed

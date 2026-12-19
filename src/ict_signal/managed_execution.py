@@ -930,8 +930,10 @@ class ManagedTradeExecutor:
             if intent.direction not in {'long', 'short'}:
                 return self._review(state, '区间入场缺少有效方向')
             stop_check = _num(intent.sl)
-            if stop_check is None or (intent.direction == 'long' and stop_check >= lower) or (intent.direction == 'short' and stop_check <= upper):
-                return self._review(state, '止损价与区间入场方向不匹配')
+            if stop_check is None:
+                return self._review(state, "开仓缺少止损价，拒绝下单")
+            if (intent.direction == 'long' and stop_check >= lower) or (intent.direction == 'short' and stop_check <= upper):
+                return self._review(state, "止损价与入场方向不匹配")
             targets = tuple(getattr(intent, 'take_profits', ()) or ())
             first_target = _num(targets[0]) if targets else _num(intent.tp)
             midpoint = (lower + upper) / Decimal(2)
@@ -974,7 +976,9 @@ class ManagedTradeExecutor:
             return self._review(state, "限价单需要有效限价")
         stop = _num(intent.sl)
         entry_level = _num(intent.price)
-        if entry_level is None or entry_level <= 0 or stop is None or stop <= 0:
+        if stop is None:
+            return self._review(state, "开仓缺少止损价，拒绝下单")
+        if entry_level is None or entry_level <= 0 or stop <= 0:
             return self._review(state, "入场价和止损价必须是有效正数")
         if mode != "fixed_margin" and (intent.position_pct is not None or intent.position_pct_max is not None):
             lower_pct = _num(intent.position_pct)
@@ -986,10 +990,9 @@ class ManagedTradeExecutor:
                 return self._review(state, f"开仓仓位比例不完整或超出本地上限 {limit:g}%")
         if intent.requires_review or intent.confidence < float(self._setting("auto_trade_min_confidence", 0.9)):
             return self._review(state, intent.reason or "置信度不足或模型要求人工复核")
-        if intent.direction == "long" and stop >= entry_level:
-            return self._review(state, "多单止损价必须低于入场价")
-        if intent.direction == "short" and stop <= entry_level:
-            return self._review(state, "空单止损价必须高于入场价")
+        if ((intent.direction == "long" and stop >= entry_level)
+                or (intent.direction == "short" and stop <= entry_level)):
+            return self._review(state, "止损价与入场方向不匹配")
         tps = tuple(getattr(intent, "take_profits", ()) or ())
         tp1 = _num(tps[0]) if tps else _num(intent.tp)
         if tp1 is not None and ((intent.direction == "long" and tp1 <= entry_level) or (intent.direction == "short" and tp1 >= entry_level)):

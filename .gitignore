@@ -7,10 +7,13 @@ __pycache__/
 *.db-shm
 *.db-wal
 *.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
 *.sqlite3-*
 *.session
 *.session-*
 .preview-history/
+pytest-of-admin/
 pytest-of-*/
 data/
 dist/
