@@ -300,7 +300,7 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         configured_chat = settings.tg_listen_chat.strip()
         chat_id = int(configured_chat) if configured_chat.lstrip('-').isdigit() else None
         for saved_message in store.tg_messages(limit=500, chat_id=chat_id):
-            record_channel_signal(store, settings.trading_scope, dict(saved_message))
+            record_channel_signal(store, settings.trading_scope, dict(saved_message), historical=True)
         if settings.tg_listen_enabled:
             try:
                 await listener.start()

@@ -166,7 +166,12 @@ class AccountRisk:
             auto = initial.get("auto_size")
             if not (_flag(initial, "reduce_only", "close") or _flag(order, "reduce_only", "close")
                     or auto in {"close_long", "close_short"}):
-                raise TradingError("存在无法核实止损的条件入场单")
+                order_id = order.get("id")
+                contract = initial.get("contract") or order.get("contract") or "未知合约"
+                identity = f"{contract} 条件单 {order_id}" if order_id else f"{contract} 条件单"
+                raise TradingError(
+                    f"存在无法核实止损的条件入场单（{identity} 未标记为只减仓或平仓）"
+                )
             if auto in {"close_long", "close_short"}:
                 side = auto.removeprefix("close_")
                 trigger = order.get("trigger") or {}

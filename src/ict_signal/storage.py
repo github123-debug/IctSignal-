@@ -538,7 +538,9 @@ class SignalStore:
                 payload=CASE WHEN excluded.payload='{}' THEN channel_trade_records.payload ELSE excluded.payload END,
                 recognition_status=excluded.recognition_status,
                 execution_status=excluded.execution_status, reason=excluded.reason
-                WHERE excluded.recognition_status <> 'pending_model'""",
+                WHERE excluded.recognition_status <> 'pending_model'
+                  AND (excluded.recognition_status <> 'historical_preview'
+                       OR channel_trade_records.recognition_status = 'pending_model')""",
             (env, message['chat_id'], message['message_id'], message['sent_ts'],
              message.get('text') or '', json.dumps(payload, ensure_ascii=False),
              recognition_status, execution_status, reason),

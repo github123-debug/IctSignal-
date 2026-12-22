@@ -103,6 +103,26 @@ async def test_fixed_margin_ignores_message_size(executor, values):
 
 
 @pytest.mark.asyncio
+async def test_75_equity_10_margin_zec_signal_exceeds_configured_stop_risk(executor):
+    executor.settings.auto_trade_size_mode = "fixed"
+    executor.settings.auto_trade_size = 10
+    executor.settings.auto_trade_leverage = 50
+    executor.settings.auto_trade_max_total_risk_pct = 15
+    executor.client.available = "75"
+    executor.client.account = {"total": "75", "unrealised_pnl": "0"}
+    intent = signal(contract="ZEC_USDT", price=650, entry_min=645, entry_max=655,
+                    sl=670, take_profits=(620, 600, 590), leverage=50,
+                    position_pct=2, position_pct_max=2)
+
+    result = await executor.execute("tg:10:122101", intent)
+
+    assert result["status"] == "review"
+    assert "总止损风险" in result["reason"]
+    assert "75 USDT 的 15% 上限" in result["reason"]
+    assert not executor.client.placed
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("balance,spec,leverage,reason", [
     ("4.99", {}, 100, "可用余额"),
     ("100", {"leverage_max": "99"}, 100, "交易所当前上限"),

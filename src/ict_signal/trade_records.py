@@ -53,20 +53,22 @@ def parse_entry_range(text: str) -> tuple[float | None, float | None]:
 
 def extract_signal_preview(text: str) -> dict[str, Any] | None:
     """Recognize explicit channel templates for display ONLY, never for execution."""
-    symbol = re.search(r"#\s*([A-Za-z0-9]+)\b", text) or re.search(
-        r"(?:交易币种|交易幣種)\s*[:：]\s*([A-Za-z0-9]+)", text)
+    code = re.search(r"(?:⭐️?|编号[:：]?|編號[:：]?)\s*([A-Za-z0-9]+-\d+)", text)
+    signal_text = text[code.start():] if code else text
+    symbol = re.search(r"#\s*([A-Za-z0-9]+)\b", signal_text) or re.search(
+        r"(?:交易币种|交易幣種)\s*[:：]\s*([A-Za-z0-9]+)", signal_text)
     entry = re.search(
         r"(?:入场位|入場位|进场点位|進場點位)\s*[:：]\s*(" + _NUM +
         r")(?:\s*[-–—~～至]\s*(" + _NUM + r")|\s*±\s*(" + _NUM + r"))?",
-        text,
+        signal_text,
     )
-    stop = re.search(r"(?:止损位|止損位)\s*[:：]\s*(" + _NUM + r")", text)
-    targets = re.search(r"(?:目标位|目標位|止盈位)\s*[:：]\s*([^\n]+)", text)
+    stop = re.search(r"(?:止损位|止損位)\s*[:：]\s*(" + _NUM + r")", signal_text)
+    targets = re.search(r"(?:目标位|目標位|止盈位)\s*[:：]\s*([^\n]+)", signal_text)
     if not symbol or not entry or not stop or not targets:
         return None
     # Conflicting directions are a review record, not a guessed side.
-    long_side = bool(re.search(r"(?:多单|多單|做多|#\s*\w+\s*多)", text))
-    short_side = bool(re.search(r"(?:空单|空單|沽空|做空|#\s*\w+\s*空)", text))
+    long_side = bool(re.search(r"(?:多单|多單|做多|#\s*\w+\s*多)", signal_text))
+    short_side = bool(re.search(r"(?:空单|空單|沽空|做空|#\s*\w+\s*空)", signal_text))
     direction = 'long' if long_side and not short_side else 'short' if short_side and not long_side else ''
     if not long_side and not short_side:
         return None
@@ -74,17 +76,16 @@ def extract_signal_preview(text: str) -> dict[str, Any] | None:
     midpoint = (low + high) / 2
     price_tolerance = float(entry[3]) if entry[3] else None
     tp = [float(value) for value in re.findall(_NUM, targets[1])]
-    leverage = re.search(r"(" + _NUM + r")\s*[xX倍]", text)
-    percent_line = re.search(r"(?:杠杆\+仓位|槓桿\+倉位|仓位占比|倉位佔比|仓位|倉位)\s*[:：]\s*([^\n]+)", text)
+    leverage = re.search(r"(" + _NUM + r")\s*[xX倍]", signal_text)
+    percent_line = re.search(r"(?:杠杆\+仓位|槓桿\+倉位|仓位占比|倉位佔比|仓位|倉位)\s*[:：]\s*([^\n]+)", signal_text)
     pct = re.search(r"(" + _NUM + r")(?:\s*[-–~～]\s*(" + _NUM + r"))?\s*%", percent_line[1]) if percent_line else None
-    code = re.search(r"(?:⭐️?|编号[:：]?|編號[:：]?)\s*([A-Za-z0-9]+-\d+)", text)
     contract = symbol[1].upper()
     if not contract.endswith('_USDT'):
         contract = contract[:-4] + '_USDT' if contract.endswith('USDT') else contract + '_USDT'
-    return {
+    preview = {
         'signal_code': code[1] if code else None,
         'contract': contract, 'direction': direction, 'action': 'open',
-        'order_type': 'market' if re.search(r'市价|市價|立即|现价|現價', text) else 'limit',
+        'order_type': 'market' if re.search(r'市价|市價|立即|现价|現價', signal_text) else 'limit',
         'entry_min': low, 'entry_max': high,
         'price': midpoint,
         'price_tolerance': price_tolerance,
@@ -93,9 +94,37 @@ def extract_signal_preview(text: str) -> dict[str, Any] | None:
         'position_pct': min(float(pct[1]), float(pct[2] or pct[1])) if pct else None,
         'position_pct_max': max(float(pct[1]), float(pct[2] or pct[1])) if pct else None,
     }
+    preview['preview_issues'] = signal_preview_issues(preview)
+    return preview
 
 
-def record_channel_signal(store: Any, env: str, message: dict) -> bool:
+def signal_preview_issues(preview: dict[str, Any]) -> list[str]:
+    """Flag explicit price geometry conflicts before a signal reaches execution."""
+    direction = preview.get('direction')
+    lower, upper = preview.get('entry_min'), preview.get('entry_max')
+    stop = preview.get('sl')
+    targets = preview.get('take_profits') or []
+    issues = []
+    if direction not in {'long', 'short'}:
+        issues.append('交易方向冲突，需人工确认')
+    elif direction == 'short' and stop <= upper:
+        issues.append('空单止损必须高于整个入场区间')
+    elif direction == 'long' and stop >= lower:
+        issues.append('多单止损必须低于整个入场区间')
+    if targets:
+        first_target = targets[0]
+        if direction == 'short' and first_target >= lower:
+            issues.append('空单首级止盈必须低于整个入场区间')
+        elif direction == 'long' and first_target <= upper:
+            issues.append('多单首级止盈必须高于整个入场区间')
+        if direction == 'short' and any(current >= previous for previous, current in zip(targets, targets[1:])):
+            issues.append('空单止盈目标应由高到低排列')
+        elif direction == 'long' and any(current <= previous for previous, current in zip(targets, targets[1:])):
+            issues.append('多单止盈目标应由低到高排列')
+    return issues
+
+
+def record_channel_signal(store: Any, env: str, message: dict, *, historical: bool = False) -> bool:
     if store.message_was_cleared(message['chat_id'], message['message_id']):
         return False
     if store.deleted_channel_record(env, message['chat_id'], message['message_id']):
@@ -103,8 +132,15 @@ def record_channel_signal(store: Any, env: str, message: dict) -> bool:
     preview = extract_signal_preview(str(message.get('text') or ''))
     if preview is None:
         return False
-    store.save_channel_trade_record(env, message, preview, recognition_status='pending_model',
-        execution_status='not_submitted', reason='模板预览，尚未经 Agent 确认；未提交交易所')
+    issues = preview.get('preview_issues') or []
+    status = 'historical_preview' if historical else 'review' if issues else 'pending_model'
+    reason = '启动时历史消息仅生成模板预览，未调用 Agent 或回放交易'
+    if not historical:
+        reason = '模板价格关系需人工核对' if issues else '模板预览，尚未经 Agent 确认；未提交交易所'
+    if issues:
+        reason += '；' + '；'.join(issues)
+    store.save_channel_trade_record(env, message, preview, recognition_status=status,
+        execution_status='not_submitted', reason=reason)
     return True
 
 

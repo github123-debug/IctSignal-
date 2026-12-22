@@ -213,7 +213,7 @@ function tgMessageCard(message) {
   const text = message.text
     ? `<p class="tg-text">${escapeHTML(message.text)}</p>`
     : message.media_type
-      ? `<p class="tg-text tg-text-muted">（${escapeHTML(mediaKind || "媒体")}消息未提供文字说明，内容请查看附件）</p>`
+      ? `<p class="tg-text tg-text-muted">（${escapeHTML(mediaKind || "媒体")}消息未提供文字说明，未参与自动识别；请查看附件）</p>`
       : `<p class="tg-text tg-text-muted">（无文本内容）</p>`;
   return `<article class="tg-message${message.is_outgoing ? " is-outgoing" : ""}">
     <div class="tg-message-meta">
@@ -348,7 +348,7 @@ function tradeRecordTargets(record) {
 function tradeRecordBadge(value, kind) {
   const labels = {
     recognition: {
-      pending_model: "待 Agent 确认", processing: "识别中", identified: "已识别", review: "待人工确认", error: "识别失败",
+      pending_model: "待 Agent 确认", historical_preview: "历史预览", processing: "识别中", identified: "已识别", review: "待人工确认", error: "识别失败",
     },
     execution: {
       not_submitted: "未提交", disabled: "已关闭", pending: "待成交", open: "持仓中",
@@ -360,7 +360,7 @@ function tradeRecordBadge(value, kind) {
   };
   const normalized = value || "unknown";
   const label = labels[kind]?.[normalized] || normalized;
-  const warning = ["review", "error", "unknown", "pending_model"].includes(normalized);
+  const warning = ["review", "error", "unknown", "pending_model", "historical_preview"].includes(normalized);
   const ok = ["identified", "open", "closed", "filled"].includes(normalized);
   return `<span class="trade-record-status ${warning ? "is-warn" : ok ? "is-ok" : ""}">${escapeHTML(label)}</span>`;
 }
