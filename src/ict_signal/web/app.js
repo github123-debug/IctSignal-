@@ -40,6 +40,8 @@ const appState = {
   refreshing: false,
 };
 
+let tgImageObserver = null;
+
 const configLabels = {
   tg_listen_enabled: "群监听开关",
   tg_chat: "监听群组",
@@ -50,6 +52,7 @@ const configLabels = {
   trading_exchange: "交易所",
   trading_env: "交易环境",
   trading_api_configured: "交易 API 凭据",
+  trading_proxy_configured: "Gate 交易代理",
   auto_trade_size_mode: "跟单仓位模式",
   auto_trade_fixed_margin_usdt: "固定保证金（fixed_margin）",
   auto_trade_size: "旧版固定保证金（fixed）",
@@ -123,7 +126,7 @@ function formatTime(value, withDate = false) {
 }
 
 function configValue(key, value) {
-  if (["tg_api_configured", "tg_session_configured", "tg_proxy_configured", "trading_api_configured", "llm_configured"].includes(key)) {
+  if (["tg_api_configured", "tg_session_configured", "tg_proxy_configured", "trading_api_configured", "trading_proxy_configured", "llm_configured"].includes(key)) {
     return { text: value ? "已配置" : "未配置", className: value ? "is-ok" : "is-warn" };
   }
   if (["tg_listen_enabled", "trading_enabled", "auto_trade_enabled", "auto_trade_real_enabled"].includes(key)) {
@@ -204,7 +207,7 @@ function tgMessageCard(message) {
   const imageMedia = new Set(["photo", "sticker", "gif"]);
   const mediaPreview = message.media_url
     ? imageMedia.has(mediaKind)
-      ? `<a class="tg-media-preview" href="${escapeHTML(message.media_url)}" target="_blank" rel="noopener"><img src="${escapeHTML(message.media_url)}" alt="Telegram ${escapeHTML(mediaKind)}" loading="lazy"></a>`
+      ? `<a class="tg-media-preview" href="${escapeHTML(message.media_url)}" target="_blank" rel="noopener"><img data-src="${escapeHTML(message.media_url)}" alt="Telegram ${escapeHTML(mediaKind)}" loading="lazy"></a>`
       : `<a class="tg-media-link" href="${escapeHTML(message.media_url)}" target="_blank" rel="noopener">打开${escapeHTML(mediaKind || "媒体")}文件</a>`
     : "";
   const reply = message.reply_to
@@ -235,7 +238,28 @@ function renderTgMessages() {
     const haystack = `${message.sender_name || ""} ${message.sender_username || ""} ${message.text || ""}`;
     return haystack.toLowerCase().includes(query);
   });
+  if (tgImageObserver) tgImageObserver.disconnect();
   $("#tgList").innerHTML = items.map(tgMessageCard).join("");
+  const images = $$("#tgList img[data-src]");
+  const loadImage = (image) => {
+    const source = image.dataset.src;
+    if (!source) return;
+    image.src = source;
+    image.removeAttribute("data-src");
+  };
+  if ("IntersectionObserver" in window) {
+    tgImageObserver = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (entry.isIntersecting) {
+          loadImage(entry.target);
+          tgImageObserver.unobserve(entry.target);
+        }
+      });
+    }, { rootMargin: "600px 0px" });
+    images.forEach((image) => tgImageObserver.observe(image));
+  } else {
+    images.forEach(loadImage);
+  }
   $("#tgCount").textContent = `${items.length} 条消息`;
   $("#tgList").classList.toggle("is-hidden", items.length === 0);
   $("#tgEmpty").classList.toggle("is-hidden", items.length !== 0);

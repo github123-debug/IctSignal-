@@ -48,6 +48,7 @@ class Settings:
     gate_real_api_secret: str = ""
     gate_demo_base_url: str = "https://fx-api-testnet.gateio.ws/api/v4"
     gate_real_base_url: str = "https://api.gateio.ws/api/v4"
+    trading_proxy: str = ""
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
@@ -114,10 +115,9 @@ class Settings:
             llm_base_url=os.getenv("LLM_BASE_URL", "").strip().rstrip("/"),
             llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
             llm_model=os.getenv("LLM_MODEL", "").strip(),
+            trading_proxy=os.getenv("TRADING_PROXY", "").strip(),
             llm_timeout_seconds=_optional_int("LLM_TIMEOUT_SECONDS", 120),
-            # Keep the existing local proxy setting working for LLM requests;
-            # LLM_PROXY takes precedence when both are present.
-            llm_proxy=(os.getenv("LLM_PROXY", "").strip() or os.getenv("TRADING_PROXY", "").strip()),
+            llm_proxy=os.getenv("LLM_PROXY", "").strip(),
             auto_trade_enabled=_bool("AUTO_TRADE_ENABLED", False),
             auto_trade_real_enabled=_bool("AUTO_TRADE_REAL_ENABLED", False),
             auto_trade_size=_optional_float("AUTO_TRADE_SIZE", 0.0),
@@ -208,6 +208,10 @@ class Settings:
             scheme = urlparse(self.llm_proxy).scheme.lower()
             if scheme not in {"http", "https", "socks5", "socks4"}:
                 raise ValueError("LLM_PROXY must use the http, https, socks5 or socks4 scheme")
+        if self.trading_proxy:
+            scheme = urlparse(self.trading_proxy).scheme.lower()
+            if scheme not in {"http", "https", "socks5", "socks4"}:
+                raise ValueError("TRADING_PROXY must use the http, https, socks5 or socks4 scheme")
         if self.trading_enabled and not (self.trading_api_key and self.trading_api_secret):
             raise ValueError(
                 f"TRADING_ENABLED=true requires API key/secret for the {self.trading_env} environment"

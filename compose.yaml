@@ -4,9 +4,15 @@ services:
       context: .
     init: true
     restart: unless-stopped
-    network_mode: host
+    ports:
+      - "127.0.0.1:8000:8000"
     env_file:
       - .env
+    environment:
+      TG_PROXY: ${TG_PROXY_DOCKER:-http://host.docker.internal:7890}
+      TRADING_PROXY: ${TRADING_PROXY_DOCKER:-http://host.docker.internal:7890}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/app/data
     read_only: true

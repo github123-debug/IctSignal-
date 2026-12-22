@@ -25,6 +25,8 @@ STATE_UNAUTHORIZED = "unauthorized"
 STATE_ERROR = "error"
 STATE_STOPPED = "stopped"
 IMAGE_MEDIA_TYPES = frozenset({"photo", "sticker", "gif"})
+MEDIA_RETENTION = timedelta(days=2)
+MEDIA_CLEANUP_INTERVAL = timedelta(days=2)
 
 
 class SessionUnauthorized(RuntimeError):
@@ -201,6 +203,8 @@ class TelegramGroupListener:
         self._chat_title = ""
         self._started_at: datetime | None = None
         self._media_lock = asyncio.Lock()
+        self._media_cleanup_task: asyncio.Task[None] | None = None
+        self._media_cleanup_stop = asyncio.Event()
 
     def set_message_handler(self, handler: Callable[[dict[str, Any]], Any]) -> None:
         self._message_handler = handler
@@ -228,6 +232,70 @@ class TelegramGroupListener:
             if path.is_file():
                 return path
         return None
+
+    def cleanup_media(self, now: datetime | None = None) -> int:
+        """Remove cached Telegram previews older than the two-day retention."""
+        directory = self.media_directory()
+        if not directory.is_dir():
+            return 0
+        cutoff = (now or datetime.now(BEIJING)).timestamp() - MEDIA_RETENTION.total_seconds()
+        removed = 0
+        for path in directory.iterdir():
+            try:
+                if not path.is_file() or path.is_symlink() or path.stat().st_mtime >= cutoff:
+                    continue
+                path.unlink()
+                removed += 1
+            except FileNotFoundError:
+                continue
+            except OSError:
+                LOGGER.warning("Could not remove expired Telegram media %s", path, exc_info=True)
+        return removed
+
+    async def start_media_cleanup(self) -> None:
+        if self._media_cleanup_task is not None and not self._media_cleanup_task.done():
+            return
+        self._media_cleanup_stop = asyncio.Event()
+        self._media_cleanup_task = asyncio.create_task(
+            self._media_cleanup_loop(), name="tg-media-cleanup"
+        )
+
+    async def stop_media_cleanup(self) -> None:
+        task = self._media_cleanup_task
+        if task is None:
+            return
+        self._media_cleanup_stop.set()
+        if not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+        self._media_cleanup_task = None
+
+    async def _media_cleanup_loop(self) -> None:
+        try:
+            while not self._media_cleanup_stop.is_set():
+                now = datetime.now(BEIJING)
+                next_midnight = (now + timedelta(days=1)).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                wait_seconds = max(1.0, (next_midnight - now).total_seconds())
+                try:
+                    await asyncio.wait_for(
+                        self._media_cleanup_stop.wait(), timeout=wait_seconds
+                    )
+                    continue
+                except asyncio.TimeoutError:
+                    pass
+                removed = self.cleanup_media(next_midnight)
+                if removed:
+                    LOGGER.info("Removed %d expired Telegram media previews", removed)
+                try:
+                    await asyncio.wait_for(
+                        self._media_cleanup_stop.wait(),
+                        timeout=MEDIA_CLEANUP_INTERVAL.total_seconds(),
+                    )
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            raise
 
     async def _cache_media(self, message: Any, chat_id: int, message_id: int) -> Path | None:
         """Cache a Telegram attachment so the dashboard can display it later."""
@@ -568,8 +636,6 @@ class TelegramGroupListener:
         data = normalize_message(message, chat_id, sender)
         if data is None:
             return
-        if data.get("media_type"):
-            await self._cache_media(message, chat_id, int(data["message_id"]))
         self.store.insert_tg_message(data)
         from .trade_records import record_channel_signal
         record_channel_signal(
@@ -592,8 +658,6 @@ class TelegramGroupListener:
             data = normalize_message(event.message, event.chat_id, sender)
             if data is None:
                 return
-            if data.get("media_type"):
-                await self._cache_media(event.message, event.chat_id, int(data["message_id"]))
             await self._cache_reply_target(event.chat_id, data.get("reply_to_message_id"))
             stored = self.store.insert_tg_message(data)
             from .trade_records import record_channel_signal
@@ -625,8 +689,6 @@ class TelegramGroupListener:
             data = normalize_message(event.message, event.chat_id, sender)
             if data is None:
                 return
-            if data.get("media_type"):
-                await self._cache_media(event.message, event.chat_id, int(data["message_id"]))
             await self._cache_reply_target(event.chat_id, data.get("reply_to_message_id"))
             stored = self.store.update_tg_message(data)
             if (stored and data.get("reply_to_message_id") and self._message_handler is not None

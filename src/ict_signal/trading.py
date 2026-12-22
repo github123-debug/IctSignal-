@@ -119,13 +119,15 @@ class GateFuturesClient:
     """Authenticated Gate USDT perpetual futures client (demo/TestNet or real)."""
 
     def __init__(self, base_url: str, api_key: str, api_secret: str, timeout: float = 15.0,
-                 *, read_only: bool = False) -> None:
+                 *, read_only: bool = False, proxy: str | None = None) -> None:
         self.read_only = read_only
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.api_secret = api_secret
+        self.proxy = proxy or None
         self.client = httpx.AsyncClient(
             timeout=timeout,
+            proxy=self.proxy,
             headers={
                 "Accept": "application/json",
                 "User-Agent": "ict-signal-trading/0.1",

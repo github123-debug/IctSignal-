@@ -79,7 +79,7 @@ python main.py tg-chats
 
 - 账号必须已加入目标群；私密群请用 `tg-chats` 得到的数字 ID。
 - 启动、重启监听和断线重连均不拉取频道历史，也不补收停机期间的消息；页面历史、搜索和“加载更早”只读取本地 SQLite 中已保存的消息。旧 `.env` 中的 `TG_BACKFILL_LIMIT` 不再生效。
-- 只保存本次监听启动后的新消息；图片消息会缓存到 `data/tg_media/` 并在「群消息」页提供预览，视频和文件提供打开链接。图片内的文字属于图片内容，不是 Telegram caption，页面会提示查看附件；当前不会对图片做 OCR。编辑仅更新本地已有记录，不补入未记录的旧消息；删除不同步。
+- 只保存本次监听启动后的新消息；图片消息保留 Telegram 消息信息，图片滚动到页面附近时才下载到 `data/tg_media/` 并提供预览。缓存按北京时间每两天在 0 点清理两天前的文件，视频和文件提供打开链接。图片内的文字属于图片内容，不是 Telegram caption，页面会提示查看附件；当前不会对图片做 OCR。编辑仅更新本地已有记录，不补入未记录的旧消息；删除不同步。
 - 一个登录会话同一时间只能被一个进程使用；重新登录前先在页面点「停止监听」。
 - 修改 `.env` 后需要重启监控台才生效。
 
@@ -176,7 +176,8 @@ LLM_BASE_URL=               # OpenAI 兼容接口，如 https://api.deepseek.com
 LLM_API_KEY=
 LLM_MODEL=
 LLM_TIMEOUT_SECONDS=120     # 单次识别最长等待时间，单位秒（10-600）
-LLM_PROXY=                  # 访问模型需要代理时填写，如 http://127.0.0.1:7890；未设置时兼容读取 TRADING_PROXY
+LLM_PROXY=                  # 访问模型需要代理时填写，如 http://127.0.0.1:7890；留空表示模型直连
+TRADING_PROXY=              # Gate 交易 API 代理，如 http://127.0.0.1:7890；建议使用固定公网出口
 AUTO_TRADE_SIZE_MODE=message_margin # 也可选 fixed_margin 或旧版 fixed
 AUTO_TRADE_FIXED_MARGIN_USDT=5      # 仅 fixed_margin 模式使用，必须大于 0
 AUTO_TRADE_DEFAULT_MARGIN_USDT=50   # 未明确张数/仓位比例时默认保证金

@@ -77,6 +77,7 @@ class DashboardData:
             "trading_exchange": settings.trading_exchange,
             "trading_env": settings.trading_env,
             "trading_api_configured": bool(settings.trading_api_key and settings.trading_api_secret),
+            "trading_proxy_configured": bool(settings.trading_proxy),
             "llm_configured": settings.llm_configured,
             "auto_trade_enabled": settings.auto_trade_enabled,
             "auto_trade_real_enabled": settings.auto_trade_real_enabled,
@@ -99,6 +100,7 @@ class DashboardData:
             "margin_mode": "cross",
             "base_url": settings.trading_base_url,
             "key_configured": bool(settings.trading_api_key and settings.trading_api_secret),
+            "proxy_configured": bool(settings.trading_proxy),
             "account_read_enabled": bool(settings.trading_api_key and settings.trading_api_secret),
             "read_only": not settings.trading_enabled,
             "auto_trade_enabled": settings.auto_trade_enabled,
@@ -276,11 +278,13 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
         data.store = store
         listener = TelegramGroupListener(settings, store, root)
         data.listener = listener
+        await listener.start_media_cleanup()
         llm_client: LLMClient | None = None
         if settings.trading_api_key and settings.trading_api_secret:
             data.trade_client = GateFuturesClient(
                 settings.trading_base_url, settings.trading_api_key,
                 settings.trading_api_secret, read_only=not settings.trading_enabled,
+                proxy=settings.trading_proxy or None,
             )
         if settings.llm_configured:
             llm_client = LLMClient(
@@ -313,6 +317,7 @@ def create_app(settings: Settings, workspace: Path | None = None) -> FastAPI:
                 await listener.stop()
             except Exception:  # noqa: BLE001
                 LOGGER.debug("Telegram listener shutdown failed", exc_info=True)
+            await listener.stop_media_cleanup()
             if data.trader is not None:
                 await data.trader.stop()
             if llm_client is not None:

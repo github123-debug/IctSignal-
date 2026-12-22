@@ -38,6 +38,11 @@ class VideoMessage(PhotoMessage):
     video = object()
 
 
+class MediaClient:
+    async def get_messages(self, _chat_id, ids):
+        return PhotoMessage() if int(ids) == PhotoMessage.id else None
+
+
 def _event(message: PhotoMessage):
     async def get_sender():
         return None
@@ -45,7 +50,7 @@ def _event(message: PhotoMessage):
     return SimpleNamespace(message=message, chat_id=-10010, get_sender=get_sender)
 
 
-def test_photo_without_caption_is_cached_and_exposed_to_dashboard(tmp_path):
+def test_photo_without_caption_is_fetched_on_demand_and_exposed_to_dashboard(tmp_path):
     settings = Settings(
         database_path=tmp_path / "messages.sqlite3",
         tg_listen_enabled=True,
@@ -64,11 +69,11 @@ def test_photo_without_caption_is_cached_and_exposed_to_dashboard(tmp_path):
     assert row is not None
     assert row["text"] == ""
     assert row["media_type"] == "photo"
-    media = listener.media_file(-10010, 2375)
-    assert media is not None and media.read_bytes() == b"fake-jpeg"
+    assert listener.media_file(-10010, 2375) is None
 
     dashboard = create_app(settings, tmp_path)
     with TestClient(dashboard) as client:
+        client.app.state.dashboard.listener._client = MediaClient()
         messages = client.get("/api/tg/messages").json()
         assert messages[0]["media_url"] == "/api/tg/media/-10010/2375"
         response = client.get("/api/tg/media/-10010/2375")
@@ -76,6 +81,29 @@ def test_photo_without_caption_is_cached_and_exposed_to_dashboard(tmp_path):
         assert response.content == b"fake-jpeg"
         assert response.headers["content-type"].startswith("image/jpeg")
 
+    store.close()
+
+
+def test_media_cleanup_removes_files_older_than_two_days(tmp_path):
+    settings = Settings(database_path=tmp_path / "messages.sqlite3")
+    store = SignalStore(settings.database_path)
+    listener = TelegramGroupListener(settings, store, tmp_path)
+    directory = listener.media_directory()
+    directory.mkdir(parents=True)
+    old = directory / "-10010_1.jpg"
+    fresh = directory / "-10010_2.jpg"
+    old.write_bytes(b"old")
+    fresh.write_bytes(b"fresh")
+    now = datetime(2026, 1, 3, 0, 0, tzinfo=timezone.utc)
+    old.touch()
+    fresh.touch()
+    import os
+    os.utime(old, (now.timestamp() - 3 * 86400, now.timestamp() - 3 * 86400))
+    os.utime(fresh, (now.timestamp() - 86400, now.timestamp() - 86400))
+
+    assert listener.cleanup_media(now) == 1
+    assert not old.exists()
+    assert fresh.exists()
     store.close()
 
 
