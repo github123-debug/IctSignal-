@@ -45,14 +45,16 @@ class FakeGate:
             {"id": "f501", "time": now - 40, "contract": "BTC_USDT", "trade_id": "501", "type": "fee", "change": "-0.1"},
             {"id": "p502", "time": now - 20, "contract": "BTC_USDT", "trade_id": "502", "type": "pnl", "change": "5"},
             {"id": "f502", "time": now - 20, "contract": "BTC_USDT", "trade_id": "502", "type": "fee", "change": "-0.2"},
-            {"id": "fund1", "time": now - 10, "contract": "BTC_USDT", "type": "fund", "change": "-0.25"},
+            {"id": "fund1", "time": now - 30, "contract": "BTC_USDT", "type": "fund", "change": "-0.25"},
         ]
 
     async def get_personal_trades(self, start, end, **kwargs):
-        return [row for row in self.trades if start <= row["create_time"] < end]
+        rows = [row for row in self.trades if start <= row["create_time"] < end]
+        return rows[kwargs.get("offset", 0):kwargs.get("offset", 0) + kwargs.get("limit", 1000)]
 
     async def get_account_book(self, start, end, **kwargs):
-        return [row for row in self.flows if start <= row["time"] < end]
+        rows = [row for row in self.flows if start <= row["time"] < end]
+        return rows[kwargs.get("offset", 0):kwargs.get("offset", 0) + kwargs.get("limit", 1000)]
 
     async def get_account(self):
         return {"user": 42}
@@ -85,8 +87,10 @@ def test_sync_deduplicates_fills_and_computes_verified_net(tmp_path):
                                         end_ts=now + 1, account_scope="gate:demo:42"))
     rows, flows = payload["executions"], payload["cashflows"]
     assert len(rows) == 2
-    assert store.trade_history_all("gate:demo:42", start_ts=now - 3600, end_ts=now + 1) == ([], [])
-    assert store.trade_history_sync_state("gate:demo:42")["status"] == "never"
+    stored_rows, stored_flows = store.trade_history_all("gate:demo:42", start_ts=now - 3600, end_ts=now + 1)
+    assert len(stored_rows) == 2
+    assert len(stored_flows) == 4
+    assert store.trade_history_sync_state("gate:demo:42")["status"] == "complete"
     by_id = {row["trade_id"]: row for row in rows}
     assert by_id["501"]["action"] == "open"
     assert by_id["501"]["status"] == "verified"
@@ -141,6 +145,7 @@ def test_history_routes_filter_summary_export_and_save_principal(tmp_path):
         gate.trades = [dict(gate.trades[0], size="1", fee="1")]
         gate.flows = [dict(gate.flows[0], change="-1")]
         data.trade_client = gate
+        client.post("/api/trade/history/sync")
         response = client.get("/api/trade/history", params={"contract": "BTC_USDT"})
         assert response.status_code == 200
         assert response.json()["total"] == 1
@@ -162,9 +167,10 @@ def test_funding_without_unique_active_channel_position_is_review():
     now = time.time()
     from ict_signal.trade_history import _associate_funding
 
-    row = {"contract": "BTC_USDT", "state": {"submitted_at": now - 60, "status": "closed"}}
-    assert _associate_funding({"contract": "BTC_USDT", "time": now - 10}, [row], now - 3600) is None
+    row = {"contract": "BTC_USDT", "state": {"submitted_at": now - 60, "closed_at": now - 5, "status": "closed", "filled_size": 1}}
+    assert _associate_funding({"contract": "BTC_USDT", "time": now - 10}, [row], now - 3600) is row
     row["state"]["status"] = "open"
+    row["state"].pop("closed_at")
     assert _associate_funding({"contract": "BTC_USDT", "time": now - 10}, [row], now - 3600) is row
     assert _associate_funding(
         {"contract": "BTC_USDT", "time": now - 10}, [row], now - 3600,

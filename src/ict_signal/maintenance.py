@@ -15,6 +15,7 @@ BUSINESS_TABLES = (
     'auto_trades', 'managed_trades', 'agent_decisions', 'channel_trade_records', 'trade_operations',
     'deleted_channel_trade_records', 'channel_inbox', 'automation_alerts', 'history_settings',
     'trade_executions', 'trade_cashflows', 'history_sync_state', 'history_key_scopes',
+    'history_source_bindings', 'history_source_snapshots', 'history_raw_events',
     'managed_trade_message_aliases', 'managed_trade_album_groups',
 )
 TERMINAL_TRADE_STATUSES = {'closed', 'error', 'cancelled', 'missed'}

@@ -6,6 +6,8 @@ from pathlib import Path
 
 
 class SignalStore:
+    history_source_key: tuple[str, str] | None = None
+
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -188,6 +190,8 @@ class SignalStore:
             );
             CREATE INDEX IF NOT EXISTS idx_trade_executions_time
                 ON trade_executions(account_scope, event_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_trade_executions_signal
+                ON trade_executions(account_scope, fingerprint);
             CREATE TABLE IF NOT EXISTS trade_cashflows (
                 account_scope TEXT NOT NULL,
                 record_id TEXT NOT NULL,
@@ -208,6 +212,8 @@ class SignalStore:
             );
             CREATE INDEX IF NOT EXISTS idx_trade_cashflows_time
                 ON trade_cashflows(account_scope, event_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_trade_cashflows_signal
+                ON trade_cashflows(account_scope, fingerprint, flow_type);
             CREATE TABLE IF NOT EXISTS history_sync_state (
                 account_scope TEXT PRIMARY KEY,
                 covered_from INTEGER,
@@ -223,6 +229,25 @@ class SignalStore:
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY(env,key_fingerprint)
             );
+            CREATE TABLE IF NOT EXISTS history_raw_events (
+                account_scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                event_ts REAL NOT NULL,
+                raw TEXT NOT NULL,
+                PRIMARY KEY(account_scope,kind,event_id)
+            );
+            CREATE TABLE IF NOT EXISTS history_source_snapshots (
+                account_scope TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                source TEXT NOT NULL,
+                PRIMARY KEY(account_scope,fingerprint)
+            );
+            CREATE TABLE IF NOT EXISTS history_source_bindings (
+                fingerprint TEXT PRIMARY KEY,
+                account_scope TEXT NOT NULL,
+                bound_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
         columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(agent_decisions)")}
@@ -234,6 +259,9 @@ class SignalStore:
         sync_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(history_sync_state)")}
         if "covered_to" not in sync_columns:
             self.connection.execute("ALTER TABLE history_sync_state ADD COLUMN covered_to INTEGER")
+        managed_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(managed_trades)")}
+        if "history_key" not in managed_columns:
+            self.connection.execute("ALTER TABLE managed_trades ADD COLUMN history_key TEXT")
         tg_columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(tg_messages)")}
         if "grouped_id" not in tg_columns:
             self.connection.execute("ALTER TABLE tg_messages ADD COLUMN grouped_id INTEGER")
@@ -601,6 +629,11 @@ class SignalStore:
             return []
         placeholders = ','.join('?' for _ in record_ids)
         eligible = f'''env=? AND id IN ({placeholders})
+            AND NOT EXISTS (SELECT 1 FROM channel_inbox i
+                WHERE i.env=channel_trade_records.env AND i.chat_id=channel_trade_records.chat_id
+                AND i.message_id=channel_trade_records.message_id
+                AND (i.status IN ('queued','processing','uncertain')
+                     OR json_extract(i.result,'$.status') IN ('success','open','closed','pending','cancelled')))
             AND (
                 execution_status IN ('not_submitted','error')
                 OR (
@@ -678,14 +711,17 @@ class SignalStore:
     def save_managed_trade(self, env: str, state: dict) -> None:
         state.setdefault("first_reduce_done", False)
         state.setdefault("second_reduce_done", False)
+        # Record provenance once at creation, even when the entry never fills.
+        # Reconciliation with a different account cannot rebind existing rows.
+        key = self.history_source_key
         self.connection.execute(
             """INSERT INTO managed_trades(env, fingerprint, chat_id, message_id,
-                contract, direction, status, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                contract, direction, status, state, history_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(env, fingerprint) DO UPDATE SET status=excluded.status,
                 state=excluded.state, updated_at=CURRENT_TIMESTAMP""",
             (env, state["fingerprint"], state["chat_id"], state["message_id"],
              state["contract"], state["direction"], state["status"],
-             json.dumps(state, ensure_ascii=False)),
+             json.dumps(state, ensure_ascii=False), key[1] if key and key[0] == env else None),
         )
         self.connection.execute(
             "INSERT OR IGNORE INTO managed_trade_message_aliases(env,chat_id,message_id,fingerprint) VALUES (?,?,?,?)",
@@ -791,7 +827,10 @@ class SignalStore:
     def trade_history_sources(self, env: str) -> dict:
         trades = []
         for row in self.connection.execute(
-            'SELECT fingerprint,chat_id,message_id,contract,status,state FROM managed_trades WHERE env=?', (env,)
+            '''SELECT m.fingerprint,m.chat_id,m.message_id,m.contract,m.direction,m.status,m.state,
+                      m.history_key IS NOT NULL AS has_history_key,k.account_scope
+                 FROM managed_trades m LEFT JOIN history_key_scopes k
+                 ON m.env=k.env AND m.history_key=k.key_fingerprint WHERE m.env=?''', (env,)
         ):
             state = json.loads(row['state'])
             trades.append({**dict(row), 'state': state})
@@ -834,6 +873,10 @@ class SignalStore:
                    'fee','point_fee','direction','action','chat_id','message_id','fingerprint',
                    'realized_pnl','status','raw')
         values = [item.get(column) for column in columns]
+        # Existing installations require fee NOT NULL. Empty text preserves an
+        # unknown fee without fabricating a numeric zero or rebuilding rows.
+        if values[columns.index('fee')] is None:
+            values[columns.index('fee')] = ''
         self.connection.execute(
             f'''INSERT INTO trade_executions(account_scope,{','.join(columns)})
                 VALUES ({','.join('?' for _ in range(len(columns)+1))})
@@ -846,6 +889,78 @@ class SignalStore:
                 status=excluded.status,raw=excluded.raw,updated_at=CURRENT_TIMESTAMP''',
             [account_scope, *values],
         )
+
+    def upsert_history_raw_event(self, account_scope: str, kind: str, event_id: str,
+                                 event_ts: float, raw: dict) -> None:
+        self.connection.execute(
+            '''INSERT INTO history_raw_events(account_scope,kind,event_id,event_ts,raw) VALUES (?,?,?,?,?)
+            ON CONFLICT(account_scope,kind,event_id) DO UPDATE SET
+            event_ts=excluded.event_ts,raw=excluded.raw''',
+            (account_scope,kind,event_id,event_ts,json.dumps(raw,ensure_ascii=False)),
+        )
+
+    def integer_history_fills(self, account_scope: str) -> list[tuple[str, int]]:
+        """Gate's old integer responses lost fractional contracts, even on nonzero fills."""
+        return [(row["event_id"], int(row["event_ts"])) for row in self.connection.execute(
+            """SELECT event_id,event_ts FROM history_raw_events
+               WHERE account_scope=? AND kind='fill' AND json_type(raw,'$.size')='integer'
+               ORDER BY event_ts""", (account_scope,)
+        )]
+
+    def history_raw_events(self, account_scope: str, kind: str) -> list[dict]:
+        return [json.loads(row['raw']) for row in self.connection.execute(
+            'SELECT raw FROM history_raw_events WHERE account_scope=? AND kind=? ORDER BY event_ts,event_id',
+            (account_scope,kind),
+        )]
+
+    def save_history_source_snapshot(self, account_scope: str, source: dict) -> None:
+        self.connection.execute(
+            '''INSERT INTO history_source_snapshots(account_scope,fingerprint,source) VALUES (?,?,?)
+            ON CONFLICT(account_scope,fingerprint) DO UPDATE SET source=excluded.source''',
+            (account_scope,source['fingerprint'],json.dumps(source,ensure_ascii=False)),
+        )
+
+    def bind_history_source(self, account_scope: str, fingerprint: str) -> bool:
+        # Telegram fingerprints repeat across demo/real. Keep a legacy source
+        # bound to the first positively matched account within that environment.
+        fingerprint = account_scope.rsplit(':', 1)[0] + ':' + fingerprint
+        row = self.connection.execute(
+            'SELECT account_scope FROM history_source_bindings WHERE fingerprint=?', (fingerprint,),
+        ).fetchone()
+        if row is not None:
+            return row['account_scope'] == account_scope
+        with self.connection:
+            self.connection.execute(
+                'INSERT OR IGNORE INTO history_source_bindings(fingerprint,account_scope) VALUES (?,?)',
+                (fingerprint,account_scope),
+            )
+        return self.connection.execute(
+            'SELECT account_scope FROM history_source_bindings WHERE fingerprint=?', (fingerprint,),
+        ).fetchone()['account_scope'] == account_scope
+
+    def history_source_snapshots(self, account_scope: str) -> list[dict]:
+        return [json.loads(row['source']) for row in self.connection.execute(
+            'SELECT source FROM history_source_snapshots WHERE account_scope=?', (account_scope,),
+        )]
+
+    def whole_signal_history(self, account_scope: str, fingerprints: list[str]) -> tuple[list[dict], list[dict]]:
+        executions, funding = [], []
+        for offset in range(0, len(fingerprints), 400):
+            batch = fingerprints[offset:offset + 400]
+            keys = ','.join('?' for _ in batch)
+            executions.extend(dict(row) for row in self.connection.execute(
+                f'''SELECT * FROM trade_executions WHERE account_scope=? AND fingerprint IN ({keys})
+                    ORDER BY event_ts,trade_id''', [account_scope, *batch]))
+            funding.extend(dict(row) for row in self.connection.execute(
+                f'''SELECT * FROM trade_cashflows WHERE account_scope=? AND fingerprint IN ({keys})
+                    AND flow_type='fund' ''', [account_scope, *batch]))
+        return executions, funding
+
+    def clear_trade_history(self, account_scope: str) -> None:
+        """Remove only this account's local cache, preserving source evidence."""
+        with self.connection:
+            for table in ('trade_executions','trade_cashflows','history_raw_events','history_sync_state'):
+                self.connection.execute(f'DELETE FROM {table} WHERE account_scope=?', (account_scope,))
 
     def upsert_trade_cashflow(self, account_scope: str, item: dict) -> None:
         columns = ('record_id','event_ts','contract','trade_id','flow_type','currency','amount','direction',

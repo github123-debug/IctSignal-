@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
+import time
+from contextvars import ContextVar
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -131,21 +136,44 @@ def _normalize_contract(value: str | None) -> str:
 
 
 class LLMClient:
-    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 120.0,
-                 *, proxy: str | None = None) -> None:
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 30.0,
+                 *, proxy: str | None = None, total_budget_seconds: float = 90.0,
+                 fallback_base_url: str = "", fallback_api_key: str = "",
+                 fallback_model: str = "") -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.timeout = float(timeout)
-        if self.timeout <= 0:
+        if not math.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError("LLM timeout must be positive")
+        self.total_budget_seconds = float(total_budget_seconds)
+        if not math.isfinite(self.total_budget_seconds) or not 0 < self.total_budget_seconds <= 90:
+            raise ValueError("LLM total budget must be positive and at most 90 seconds")
+        fallback = (fallback_base_url, fallback_api_key, fallback_model)
+        if any(fallback) and not all(fallback):
+            raise ValueError("LLM fallback requires base URL, API key and model")
+        self.fallback = ((fallback_base_url.rstrip("/"), fallback_api_key, fallback_model)
+                         if all(fallback) else None)
         self.proxy = proxy or None
         request_timeout = httpx.Timeout(
             self.timeout,
             connect=min(15.0, self.timeout),
         )
         self.client = httpx.AsyncClient(timeout=request_timeout, proxy=self.proxy)
-        self.last_usage: dict[str, Any] = {}
+        self._usage_context: ContextVar[dict[str, Any] | None] = ContextVar(
+            f"llm_usage_{id(self)}", default=None)
+
+    @property
+    def last_usage(self) -> dict[str, Any]:
+        usage = self._usage_context.get()
+        if usage is None:
+            usage = {}
+            self._usage_context.set(usage)
+        return usage
+
+    @last_usage.setter
+    def last_usage(self, usage: dict[str, Any]) -> None:
+        self._usage_context.set(usage)
 
     async def close(self) -> None:
         await self.client.aclose()
@@ -155,11 +183,33 @@ class LLMClient:
             "skill_version": skill_version(),
             "supported_actions": sorted(_ACTIONS),
             "timeout_seconds": self.timeout,
+            "total_budget_seconds": self.total_budget_seconds,
+            "fallback_configured": self.fallback is not None,
             "proxy_configured": bool(self.proxy),
         }
 
-    async def classify(self, text: str, context: dict[str, Any] | None = None) -> TradeIntent:
-        self.last_usage = {"skill_version": skill_version(), "model": self.model}
+    async def classify(self, text: str, context: dict[str, Any] | None = None,
+                       *, budget_seconds: float | None = None) -> TradeIntent:
+        started = time.monotonic()
+        self.last_usage = {"skill_version": skill_version(), "model": self.model,
+                           "source": "llm", "attempts": 0, "elapsed_ms": 0}
+        budget = self.total_budget_seconds
+        if budget_seconds is not None:
+            if not math.isfinite(budget_seconds):
+                raise LLMError("LLM recognition budget must be finite")
+            budget = min(budget, budget_seconds)
+        try:
+            if budget <= 0:
+                raise LLMError("LLM recognition budget exhausted (timeout)")
+            async with asyncio.timeout(budget):
+                return await self._classify(text, context, started + budget)
+        except TimeoutError:
+            raise LLMError("LLM recognition budget exhausted (timeout)") from None
+        finally:
+            self.last_usage["elapsed_ms"] = max(0, int((time.monotonic() - started) * 1000))
+
+    async def _classify(self, text: str, context: dict[str, Any] | None,
+                        deadline: float) -> TradeIntent:
         if not isinstance(text, str) or (context is not None and not isinstance(context, dict)):
             raise LLMError("Message must be text and context must be an object")
         if len(text) > MESSAGE_LIMIT:
@@ -183,18 +233,7 @@ class LLMClient:
                 {"role": "user", "content": envelope},
             ],
         }
-        try:
-            response = await self.client.post(
-                f"{self.base_url}/chat/completions", json=payload,
-                headers={"Authorization": f"Bearer {self.api_key}"},
-            )
-        except httpx.ReadTimeout:
-            raise LLMError(f"LLM request timed out after {self.timeout:g} seconds") from None
-        except httpx.HTTPError as exc:
-            raise LLMError(f"LLM request failed: {exc.__class__.__name__}") from None
-        if response.status_code >= 400:
-            # Provider errors may echo credentials, message contents or request URLs.
-            raise LLMError(f"LLM HTTP {response.status_code}")
+        response = await self._request(payload, deadline)
         try:
             response_data = response.json()
             content = response_data["choices"][0]["message"]["content"]
@@ -207,6 +246,71 @@ class LLMClient:
             intent = replace(intent, action="review", requires_review=True,
                              reason="Too many candidate orders for a complete context")
         return intent
+
+    @staticmethod
+    def _retry_after(response: httpx.Response) -> float:
+        raw = response.headers.get("Retry-After", "")
+        try:
+            seconds = float(raw)
+            return max(0.0, seconds) if math.isfinite(seconds) else 0.0
+        except ValueError:
+            try:
+                until = parsedate_to_datetime(raw)
+                if until.tzinfo is None:
+                    until = until.replace(tzinfo=timezone.utc)
+                return max(0.0, (until - datetime.now(timezone.utc)).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                return 0.0
+
+    async def _request(self, payload: dict, deadline: float) -> httpx.Response:
+        endpoints = [(self.base_url, self.api_key, self.model)]
+        if self.fallback:
+            endpoints.append(self.fallback)
+        error = "LLM recognition budget exhausted (timeout)"
+        for index, (base_url, api_key, model) in enumerate(endpoints):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            # Reserve half of the remaining recognition budget for the backup.
+            endpoint_deadline = time.monotonic() + remaining / (len(endpoints) - index)
+            self.last_usage.update(model=model, source="fallback_llm" if index else "llm")
+            for attempt in range(3):
+                remaining = endpoint_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.last_usage["attempts"] += 1
+                retry_after = 0.0
+                attempt_timeout = min(self.timeout, remaining)
+                try:
+                    async with asyncio.timeout(attempt_timeout):
+                        response = await self.client.post(
+                            base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions",
+                            json={**payload, "model": model},
+                            headers={"Authorization": f"Bearer {api_key}"},
+                            timeout=httpx.Timeout(attempt_timeout, connect=min(15.0, attempt_timeout)),
+                        )
+                except (httpx.TimeoutException, TimeoutError):
+                    error = "LLM request timeout"
+                except (httpx.NetworkError, httpx.RemoteProtocolError):
+                    error = "LLM connection error"
+                except httpx.HTTPError:
+                    raise LLMError("LLM request failed (transport)") from None
+                else:
+                    if response.status_code < 400:
+                        return response
+                    # Never retain response bodies, request URLs or credentials.
+                    error = f"LLM HTTP {response.status_code}"
+                    if response.status_code != 429 and not 500 <= response.status_code < 600:
+                        raise LLMError(error)
+                    if response.status_code == 429:
+                        retry_after = self._retry_after(response)
+                if attempt == 2:
+                    break
+                delay = max(2.0 ** attempt, retry_after)
+                if delay >= endpoint_deadline - time.monotonic():
+                    break
+                await asyncio.sleep(delay)
+        raise LLMError(error)
 
     def _record_usage(self, usage: Any) -> None:
         if not isinstance(usage, dict):
@@ -221,7 +325,8 @@ class LLMClient:
             if type(value) is int and value >= 0:
                 self.last_usage["cached_tokens"] = value
 
-    def _to_intent(self, data: dict[str, Any], raw: str, context: dict[str, Any] | None = None) -> TradeIntent:
+    @staticmethod
+    def _to_intent(data: dict[str, Any], raw: str, context: dict[str, Any] | None = None) -> TradeIntent:
         if set(data) - _FIELDS:
             raise LLMError("Unexpected model output field")
         is_trading = _boolean(data, "is_trading")
@@ -307,6 +412,9 @@ class LLMClient:
                     issues.append("Conditional re-entry requires a confirmed entry price or range")
             order_type = "limit"
         if is_trading and action not in {"ignore", "review"}:
+            if action in {"open", "reopen", "add"} and contract in {
+                    "GOLD_USDT", "SILVER_USDT", "XAU_USDT", "XAG_USDT", "XAUUSD_USDT", "XAGUSD_USDT"}:
+                issues.append("Gold and silver cannot open exposure automatically")
             if not contract:
                 issues.append("Contract is missing")
             if action == "open" and not direction:

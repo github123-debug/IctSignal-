@@ -8,8 +8,10 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 
+from .autotrade import STALE_MESSAGE_WINDOW_MS
 from .config import Settings
 from .storage import SignalStore
+from .trade_records import record_channel_signal
 
 LOGGER = logging.getLogger(__name__)
 
@@ -27,10 +29,23 @@ STATE_STOPPED = "stopped"
 IMAGE_MEDIA_TYPES = frozenset({"photo", "sticker", "gif"})
 MEDIA_RETENTION = timedelta(days=2)
 MEDIA_CLEANUP_INTERVAL = timedelta(days=2)
+HISTORY_CHECK_SECONDS = 60
 
 
 class SessionUnauthorized(RuntimeError):
     """Raised when the saved Telethon session is missing or no longer valid."""
+
+
+def _session_rejected(exc: Exception) -> bool:
+    return any(base.__name__ in {
+        "UnauthorizedError", "AuthKeyError", "AuthKeyNotFound", "AuthKeyInvalidError",
+        "AuthKeyUnregisteredError", "AuthKeyDuplicatedError", "SessionRevokedError",
+        "SessionExpiredError", "UserDeactivatedError", "UserDeactivatedBanError",
+    } for base in type(exc).__mro__)
+
+
+def _connection_error(exc: Exception) -> bool:
+    return _session_rejected(exc) or "FloodWait" in type(exc).__name__
 
 
 def _to_ms(value: Any) -> int | None:
@@ -196,6 +211,11 @@ class TelegramGroupListener:
         self._lock = asyncio.Lock()
         self._message_handler: Callable[[dict[str, Any]], Any] | None = None
         self._handler_tasks: set[asyncio.Task] = set()
+        self._deleted_handler: Callable[[int, tuple[int, ...]], Any] | None = None
+        self._live_queue: asyncio.Queue | None = None
+        self._first_live_id: int | None = None
+        self._pending_edits: dict[int, Any] = {}
+        self._backoff = 5.0
         self._state = STATE_DISABLED if not settings.tg_listen_enabled else STATE_STOPPED
         self._authorized = False
         self._last_error: str | None = None
@@ -207,7 +227,23 @@ class TelegramGroupListener:
         self._media_cleanup_stop = asyncio.Event()
 
     def set_message_handler(self, handler: Callable[[dict[str, Any]], Any]) -> None:
+        """Compatibility hook for embedded callers. Production uses the inbox worker."""
         self._message_handler = handler
+
+    def set_deleted_handler(self, handler: Callable[[int, tuple[int, ...]], Any]) -> None:
+        self._deleted_handler = handler
+
+    def _cursor_key(self, chat_id: int) -> str:
+        return f"message_cursor:{int(chat_id)}"
+
+    def _cursor(self, chat_id: int) -> int | None:
+        value = self.store.tg_get_state(self._cursor_key(chat_id))
+        return int(value) if value is not None else None
+
+    def _advance_cursor(self, chat_id: int, message_id: int) -> None:
+        current = self._cursor(chat_id)
+        if current is None or message_id > current:
+            self.store.tg_set_state(self._cursor_key(chat_id), str(message_id))
 
     # ------------------------------------------------------------------ paths
     def session_path(self) -> Path:
@@ -374,6 +410,7 @@ class TelegramGroupListener:
             "running": self.running,
             "chat": self.settings.tg_listen_chat,
             "chat_id": chat_id,
+            "message_cursor": self._cursor(chat_id) if chat_id is not None else None,
             "chat_title": title,
             "proxy_configured": bool(self.settings.tg_proxy),
             "last_error": self._last_error,
@@ -460,9 +497,10 @@ class TelegramGroupListener:
 
     # ------------------------------------------------------------ main loop
     async def _run(self) -> None:
-        backoff = 5
+        self._backoff = 5
         try:
             while not self._stop_event.is_set():
+                flood_wait = 0.0
                 try:
                     await self._connect_and_listen()
                     self._last_error = "连接已断开"
@@ -477,7 +515,7 @@ class TelegramGroupListener:
                     raise
                 except Exception as exc:  # noqa: BLE001 - surface any client failure
                     name = type(exc).__name__
-                    if "Unauthorized" in name or "AuthKey" in name:
+                    if _session_rejected(exc):
                         self._authorized = False
                         self._last_error = (
                             "Telegram 会话已失效，请重新运行 python main.py tg-login"
@@ -488,9 +526,8 @@ class TelegramGroupListener:
                     self._last_error = f"{name}: {exc}"
                     self._state = STATE_ERROR
                     LOGGER.warning("Telegram listener error: %s", self._last_error)
-                    wait = getattr(exc, "seconds", 0) or 0
-                    if wait:
-                        backoff = max(backoff, min(int(wait) + 1, 900))
+                    if "FloodWait" in name:
+                        flood_wait = float(getattr(exc, "seconds", 0) or 0) + 1
                 finally:
                     client, self._client = self._client, None
                     self._authorized = False
@@ -502,16 +539,17 @@ class TelegramGroupListener:
                 if self._stop_event.is_set():
                     break
                 self._state = STATE_CONNECTING
-                try:
-                    await asyncio.wait_for(
-                        self._stop_event.wait(), timeout=backoff
-                    )
-                except asyncio.TimeoutError:
-                    pass
-                backoff = min(backoff * 2, 60)
+                await self._wait_reconnect(max(self._backoff, flood_wait))
+                self._backoff = min(self._backoff * 2, 60)
         finally:
             if self._state not in {STATE_UNAUTHORIZED, STATE_DISABLED}:
                 self._state = STATE_STOPPED
+
+    async def _wait_reconnect(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
 
     async def _connect_and_listen(self) -> None:
         if self.settings.tg_proxy:
@@ -538,6 +576,8 @@ class TelegramGroupListener:
 
         from telethon import events  # lazy import: dashboard stays usable without it
 
+        self._live_queue = asyncio.Queue()
+        self._first_live_id = None
         client.add_event_handler(self._on_new_message, events.NewMessage(chats=entity))
         client.add_event_handler(
             self._on_edit_message, events.MessageEdited(chats=entity)
@@ -546,14 +586,125 @@ class TelegramGroupListener:
             self._on_deleted_message, events.MessageDeleted(chats=entity)
         )
 
+        # Event handlers enqueue immediately. The consumer starts only after the
+        # durable cursor has been read, keeping pushes received during backfill.
         self._state = STATE_CONNECTED
+        self._backoff = 5
         self._last_error = None
         LOGGER.info(
             "Telegram group listener connected to %s (%s)",
             self._chat_title,
             self._chat_id,
         )
-        await client.run_until_disconnected()
+        # Keep the existing read-only dashboard archive separate from the inbox.
+        history = asyncio.create_task(
+            self._history_loop(client, entity, self._chat_id, self._started_at),
+            name="tg-history",
+        )
+        consumer = asyncio.create_task(
+            self._consume_updates(client, entity, self._chat_id), name="tg-inbox-ingest"
+        )
+        disconnected = asyncio.create_task(client.run_until_disconnected(), name="tg-disconnect")
+        stopped = asyncio.create_task(self._stop_event.wait(), name="tg-stop")
+        try:
+            done, _ = await asyncio.wait(
+                {history, consumer, disconnected, stopped}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                if task is not stopped:
+                    task.result()
+        finally:
+            self._live_queue = None
+            self._pending_edits.clear()
+            for task in (history, consumer, disconnected, stopped):
+                task.cancel()
+            await asyncio.gather(history, consumer, disconnected, stopped, return_exceptions=True)
+
+    async def _consume_updates(self, client: Any, entity: Any, chat_id: int) -> None:
+        cursor = self._cursor(chat_id)
+        if cursor is None:
+            latest = await client.get_messages(entity, limit=1)
+            if not isinstance(latest, (list, tuple)):
+                latest = [latest] if latest is not None else []
+            cursor = int(latest[0].id) if latest else 0
+            # The baseline request can already include a live push that has
+            # not reached the inbox. Leave it recoverable after a crash.
+            if self._first_live_id is not None:
+                cursor = min(cursor, self._first_live_id - 1)
+            self.store.tg_set_state(self._cursor_key(chat_id), str(cursor))
+        async for message in client.iter_messages(entity, min_id=cursor, reverse=True):
+            if getattr(message, "chat_id", chat_id) != chat_id:
+                continue
+            await self._persist_message(message, chat_id)
+        queue = self._live_queue
+        if queue is None:
+            return
+        while not self._stop_event.is_set():
+            event, edited = await queue.get()
+            try:
+                if not edited and int(event.message.id) <= cursor:
+                    # A replayed push can predate the first-run baseline even
+                    # though there was intentionally no inbox entry for it.
+                    continue
+                await self._store_event(event, edited=edited)
+            finally:
+                if edited and self._pending_edits.get(event.message.id) is event.message:
+                    self._pending_edits.pop(event.message.id)
+                queue.task_done()
+
+    async def _history_loop(
+        self, client: Any, entity: Any, chat_id: int, started_at: datetime
+    ) -> None:
+        since_ms = beijing_day_start_ms(started_at)
+        while not self._stop_event.is_set():
+            # This optional archive only supplies dashboard history. It must
+            # never claim an inbox revision ahead of the cursor scan.
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            before = max(started_at, now - timedelta(milliseconds=STALE_MESSAGE_WINDOW_MS))
+            delay = HISTORY_CHECK_SECONDS
+            try:
+                count = await self._recover_history(client, entity, chat_id, since_ms, before)
+            except Exception as exc:
+                if _connection_error(exc):
+                    raise
+                delay = max(delay, getattr(exc, "seconds", 0) or 0)
+                LOGGER.warning("Telegram history check failed for %s, retrying in %ss: %s",
+                               chat_id, delay, type(exc).__name__)
+            else:
+                if count:
+                    LOGGER.info("Recovered %d Telegram messages for %s (history only)", count, chat_id)
+                # Advance only after a complete scan. Overlap a minute for late
+                # arrivals, regardless of newer IDs already received by push.
+                since_ms = max(since_ms, int(before.timestamp() * 1000) - HISTORY_CHECK_SECONDS * 1000)
+            await asyncio.sleep(delay)
+
+    async def _recover_history(
+        self, client: Any, entity: Any, chat_id: int, since_ms: int, before: datetime
+    ) -> int:
+        """Fill gaps newest first, without replaying messages into the trader."""
+        before_ms = int(before.timestamp() * 1000)
+        recovered = 0
+        async for message in client.iter_messages(entity, offset_date=before):
+            if getattr(message, "chat_id", chat_id) != chat_id:
+                continue
+            sent_ts = _to_ms(getattr(message, "date", None))
+            if sent_ts is None or sent_ts >= before_ms:
+                continue
+            if sent_ts < since_ms:
+                break
+            data = normalize_message(message, chat_id)
+            if data is None:
+                continue
+            if self._persist_historical(data):
+                recovered += 1
+        return recovered
+
+    def _persist_historical(self, data: dict[str, Any]) -> bool:
+        if not self.store.insert_tg_message(data):
+            return False
+        env = getattr(self.settings, "trading_scope", self.settings.trading_env)
+        record_channel_signal(self.store, env, data, historical=True)
+        return True
 
     def _make_client(self) -> Any:
         if self._client_factory is not None:
@@ -595,6 +746,8 @@ class TelegramGroupListener:
                 return resolved
             raise ValueError("Telegram 返回的会话 ID 与监听目标不一致")
         except Exception as direct_error:
+            if _connection_error(direct_error):
+                raise
             try:
                 async for dialog in client.iter_dialogs(limit=300):
                     entity = dialog.entity
@@ -603,7 +756,9 @@ class TelegramGroupListener:
                             return entity
                     elif getattr(entity, "title", None) == raw:
                         return entity
-            except Exception:
+            except Exception as exc:
+                if _connection_error(exc):
+                    raise
                 LOGGER.debug("dialog scan failed", exc_info=True)
             raise ValueError(
                 f"无法解析群 {raw}，请确认账号已加入该群，或用 tg-chats 复制群 id"
@@ -620,7 +775,9 @@ class TelegramGroupListener:
             # Fetch the full Telegram object when the reply target was missed
             # locally (albums and media replies can arrive out of order).
             message = await client.get_messages(chat_id, ids=int(reply_id))
-        except Exception:
+        except Exception as exc:
+            if _connection_error(exc):
+                raise
             LOGGER.debug("Could not fetch replied Telegram message %s", reply_id, exc_info=True)
             return
         if isinstance(message, (list, tuple)):
@@ -631,49 +788,84 @@ class TelegramGroupListener:
         if sender is None:
             try:
                 sender = await client.get_entity(getattr(message, "sender_id", None))
-            except Exception:
+            except Exception as exc:
+                if _connection_error(exc):
+                    raise
                 sender = None
         data = normalize_message(message, chat_id, sender)
         if data is None:
             return
-        self.store.insert_tg_message(data)
-        from .trade_records import record_channel_signal
-        record_channel_signal(
-            self.store, getattr(self.settings, "trading_scope", self.settings.trading_env), data
-        )
+        self._persist_historical(data)
 
     async def _on_new_message(self, event: Any) -> None:
         try:
             if self._chat_id is not None and event.chat_id != self._chat_id:
                 return
-            sent_ts = _to_ms(getattr(event.message, "date", None))
-            started_ts = _to_ms(self._started_at)
-            if sent_ts is not None and started_ts is not None and sent_ts < started_ts:
+            if self._live_queue is not None:
+                mid = int(event.message.id)
+                if self._first_live_id is None or mid < self._first_live_id:
+                    self._first_live_id = mid
+                self._live_queue.put_nowait((event, False))
                 return
-            sender = None
-            try:
-                sender = await event.get_sender()
-            except Exception:
-                sender = getattr(event.message, "sender", None)
-            data = normalize_message(event.message, event.chat_id, sender)
-            if data is None:
-                return
-            await self._cache_reply_target(event.chat_id, data.get("reply_to_message_id"))
-            stored = self.store.insert_tg_message(data)
-            from .trade_records import record_channel_signal
-            record_channel_signal(
-                self.store, getattr(self.settings, "trading_scope", self.settings.trading_env), data
-            )
-            if stored and self._message_handler is not None and self._state == STATE_CONNECTED:
-                task = asyncio.create_task(self._run_handler(data), name="tg-message-agent")
-                self._handler_tasks.add(task)
-                task.add_done_callback(self._handler_tasks.discard)
+            await self._store_event(event)
         except Exception:  # noqa: BLE001 - never kill the update loop
             LOGGER.exception("Failed to store Telegram group message")
 
+    async def _store_event(self, event: Any, *, edited: bool = False) -> bool:
+        try:
+            sender = await event.get_sender()
+        except Exception as exc:
+            if _connection_error(exc):
+                raise
+            sender = getattr(event.message, "sender", None)
+        return await self._persist_message(event.message, event.chat_id, sender, edited=edited)
+
+    async def _persist_message(
+        self, message: Any, chat_id: int, sender: Any = None, *, edited: bool = False
+    ) -> bool:
+        data = normalize_message(message, chat_id, sender)
+        if data is None:
+            return False
+        await self._cache_reply_target(chat_id, data.get("reply_to_message_id"))
+        # A later push may already supersede the page fetched from Telegram.
+        # Never enqueue a stale opening while its edit waits behind backfill.
+        pending = self._pending_edits.get(data["message_id"])
+        if pending is not None and not edited:
+            newer = normalize_message(pending, chat_id)
+            if newer and (newer.get("edited_ts") or 0) >= (data.get("edited_ts") or 0):
+                data = newer
+        if (edited or pending is not None) and not data.get("edited_ts"):
+            data["edited_ts"] = int(datetime.now(timezone.utc).timestamp() * 1000)
+        existing = self.store.tg_message(chat_id, data["message_id"])
+        # An edit can be delivered before its original during catch-up. Never
+        # reconstruct an executable original revision after the edited version.
+        if existing and (existing.get("edited_ts") or 0) > (data.get("edited_ts") or 0):
+            # Even the newest version may only be a dashboard archive or an
+            # interrupted write. Repair its inbox entry before acknowledging.
+            data = existing
+        if data.get("edited_ts") and existing:
+            self.store.update_tg_message(data)
+        else:
+            self.store.insert_tg_message(data)
+        # tg_messages may already exist after a crash between its write and the
+        # inbox write. Always repair the inbox before acknowledging the cursor.
+        env = getattr(self.settings, "trading_scope", self.settings.trading_env)
+        accepted = self.store.automation.enqueue(env, data)
+        if not edited and (accepted or self.store.connection.execute(
+            "SELECT 1 FROM channel_inbox WHERE env=? AND chat_id=? AND message_id=? LIMIT 1",
+            (env, chat_id, data["message_id"]),
+        ).fetchone()):
+            self._advance_cursor(chat_id, data["message_id"])
+        if accepted and self._message_handler is not None and self._state == STATE_CONNECTED:
+            task = asyncio.create_task(self._run_handler(data), name="tg-message-agent")
+            self._handler_tasks.add(task)
+            task.add_done_callback(self._handler_tasks.discard)
+        return accepted
+
     async def _run_handler(self, message: dict[str, Any]) -> None:
         try:
-            await self._message_handler(message)  # type: ignore[misc]
+            if self._message_handler is not None:
+                await self._message_handler({**message, "_legacy_callback": True})
         except Exception:  # noqa: BLE001
             LOGGER.exception("Telegram message handler failed")
 
@@ -681,21 +873,14 @@ class TelegramGroupListener:
         try:
             if self._chat_id is not None and event.chat_id != self._chat_id:
                 return
-            sender = None
-            try:
-                sender = await event.get_sender()
-            except Exception:
-                sender = getattr(event.message, "sender", None)
-            data = normalize_message(event.message, event.chat_id, sender)
-            if data is None:
+            if self._live_queue is not None:
+                previous = self._pending_edits.get(event.message.id)
+                if ((_to_ms(getattr(event.message, "edit_date", None)) or 0)
+                        >= (_to_ms(getattr(previous, "edit_date", None)) or 0)):
+                    self._pending_edits[event.message.id] = event.message
+                self._live_queue.put_nowait((event, True))
                 return
-            await self._cache_reply_target(event.chat_id, data.get("reply_to_message_id"))
-            stored = self.store.update_tg_message(data)
-            if (stored and data.get("reply_to_message_id") and self._message_handler is not None
-                    and self._state == STATE_CONNECTED):
-                task = asyncio.create_task(self._run_handler(data), name="tg-edited-reply-agent")
-                self._handler_tasks.add(task)
-                task.add_done_callback(self._handler_tasks.discard)
+            await self._store_event(event, edited=True)
         except Exception:  # noqa: BLE001
             LOGGER.exception("Failed to update edited Telegram message")
 
@@ -706,13 +891,18 @@ class TelegramGroupListener:
         # configured chat, so leave the managed order untouched.
         if chat_id is None or (self._chat_id is not None and int(chat_id) != self._chat_id):
             return
-        handler = self._message_handler
-        callback = getattr(handler, "__self__", None)
-        deleted_handler = getattr(callback, "handle_deleted_messages", None)
-        if not callable(deleted_handler):
-            return
+        deleted_handler = self._deleted_handler
+        if deleted_handler is None:
+            callback = getattr(self._message_handler, "__self__", None)
+            deleted_handler = getattr(callback, "handle_deleted_messages", None)
         deleted_ids = tuple(int(value) for value in (getattr(event, "deleted_ids", None) or ()))
         if not deleted_ids:
+            return
+        # A queued or currently classified opening may not have an order yet.
+        # Mark it synchronously before requesting cancellation of pending orders.
+        for message_id in deleted_ids:
+            self.store.tg_set_state(f"deleted:{chat_id}:{message_id}", "1")
+        if not callable(deleted_handler):
             return
         task = asyncio.create_task(
             deleted_handler(int(chat_id), deleted_ids), name="tg-deleted-message-agent"

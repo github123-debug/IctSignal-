@@ -7,9 +7,9 @@
     <title>Telegram 自动跟单</title>
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/static/vendor/tabler-1.8.1.min.css">
-    <link rel="stylesheet" href="/static/styles.css">
+    <link rel="stylesheet" href="/static/styles.css?v=20261223-3">
     <script src="/static/vendor/lucide.min.js" defer></script>
-    <script src="/static/app.js" defer></script>
+    <script src="/static/app.js?v=20261223-3" defer></script>
   </head>
   <body>
     <div class="app-shell">
@@ -110,16 +110,29 @@
             <section class="trade-tab-panel is-active" id="tradePanelRecords" role="tabpanel" aria-labelledby="tradeTabRecords" data-trade-panel="records">
               <div class="section-heading"><div><span class="eyebrow">CHANNEL SIGNALS</span><h2>频道消息处理记录</h2></div><span class="quiet-value" id="tradeRecordCount">0 条</span></div>
               <div class="trade-record-toolbar">
-                <div class="range-entry-toolbar"><span class="range-mode-label">区间入场</span><span class="toolbar-count" id="rangeModeStatus">中点一笔限价</span></div>
+                <div class="trade-record-filters">
+                  <label class="search-field">
+                    <i data-lucide="search"></i>
+                    <input id="tradeRecordsSearch" class="form-control form-control-sm" type="search" placeholder="搜索原文、币种或原因" aria-label="搜索消息" maxlength="500">
+                  </label>
+                  <select id="tradeRecordsStatus" class="form-select form-select-sm" aria-label="处理状态">
+                    <option value="">全部状态</option><option value="executed">已执行</option><option value="ignored">已忽略</option>
+                    <option value="review">待复核</option><option value="failed">失败</option><option value="expired">过期</option>
+                  </select>
+                </div>
                 <div class="trade-record-actions">
-                <span class="toolbar-count" id="tradeRecordsSelectionCount" aria-live="polite">已选 0 条</span>
-                <button class="icon-button btn btn-icon btn-outline-secondary" id="tradeRecordsClearSelection" type="button" title="取消全部勾选" aria-label="取消全部勾选" disabled><i data-lucide="x"></i></button>
-                <button class="command-button btn btn-outline-danger" id="tradeRecordsBatchDelete" type="button" disabled><i data-lucide="trash-2"></i><span>批量删除</span></button>
+                  <span class="toolbar-count" id="tradeRecordsSelectionCount" aria-live="polite">已选 0 条</span>
+                  <button class="icon-button btn btn-icon btn-outline-secondary" id="tradeRecordsClearSelection" type="button" title="取消全部勾选" aria-label="取消全部勾选" disabled><i data-lucide="x"></i></button>
+                  <button class="command-button btn btn-outline-danger" id="tradeRecordsBatchDelete" type="button" disabled><i data-lucide="trash-2"></i><span>批量删除</span></button>
+                </div>
               </div>
-              <p class="range-entry-note">区间消息按中点提交一笔 GTC 限价；明确市价消息立即执行。关联减仓或平仓消息会先撤销未成交入场单。</p>
-              </div>
+              <div id="tradeRecordsNotice" role="status" class="maintenance-status is-hidden"></div>
               <div class="table-wrap large-table trade-record-wrap"><table class="table table-vcenter">
-                <thead><tr><th class="trade-record-select-cell"><input class="trade-record-checkbox" id="tradeRecordsSelectAll" type="checkbox" title="全选当前页可删除记录" aria-label="全选当前页可删除记录" disabled></th><th>时间 / 消息</th><th>合约 / 方向 / 动作</th><th>入场 / 类型</th><th>止损 / 止盈</th><th>杠杆 / 仓位</th><th>识别状态</th><th>执行 / 成交</th><th>请求 / 成交张数</th><th>订单 / 说明</th><th>操作</th></tr></thead>
+                <thead><tr>
+                  <th class="trade-record-select-cell"><input class="trade-record-checkbox" id="tradeRecordsSelectAll" type="checkbox" title="全选当前页可删除记录" aria-label="全选当前页可删除记录" disabled></th>
+                  <th>时间 / 消息</th><th>处理结果 / 原因</th><th>识别来源</th><th>合约 / 动作</th>
+                  <th>入场 / 保护</th><th>杠杆 / 仓位</th><th>执行 / 成交</th><th>请求 / 成交张数</th><th>操作</th>
+                </tr></thead>
                 <tbody id="tradeRecordsBody"></tbody>
               </table><div class="empty-state" id="tradeRecordsEmpty"><i data-lucide="messages-square"></i><strong>尚无频道消息处理记录</strong></div></div>
               <div class="trade-record-pagination">
@@ -135,8 +148,16 @@
               </div>
             </section>
             <section class="trade-tab-panel" id="tradePanelHistory" role="tabpanel" aria-labelledby="tradeTabHistory" data-trade-panel="history">
-              <div class="section-heading history-heading"><div><span class="eyebrow">CHANNEL COPY TRADING</span><h2>历史成交与盈亏</h2></div><div class="history-actions"><button class="icon-button btn btn-icon btn-outline-secondary" id="tradeHistorySync" type="button" title="刷新官方历史" aria-label="刷新官方历史"><i data-lucide="refresh-cw"></i></button><button class="icon-button btn btn-icon btn-outline-secondary" id="tradeHistoryExport" type="button" title="导出当前筛选 CSV" aria-label="导出当前筛选 CSV"><i data-lucide="download"></i></button></div></div>
-              <div class="maintenance-status history-sync-status" id="tradeHistoryStatus" aria-live="polite">配置只读 Gate Key 后直接读取官方历史；数据按账户及模拟/实盘隔离。</div>
+              <div class="section-heading history-heading">
+                <div><span class="eyebrow">GATE FUTURES</span><h2>历史成交与盈亏</h2></div>
+                <div class="history-actions">
+                  <select id="tradeHistoryScope" class="form-select form-select-sm" aria-label="统计口径"><option value="false">全部账户</option><option value="true">仅频道跟单</option></select>
+                  <button class="icon-button btn btn-icon btn-outline-secondary" id="tradeHistorySync" type="button" title="同步 Gate 历史" aria-label="同步 Gate 历史"><i data-lucide="refresh-cw"></i></button>
+                  <button class="icon-button btn btn-icon btn-outline-secondary" id="tradeHistoryExport" type="button" title="导出当前筛选 CSV" aria-label="导出当前筛选 CSV"><i data-lucide="download"></i></button>
+                  <button class="icon-button btn btn-icon btn-outline-danger" id="tradeHistoryClear" type="button" title="清除当前账户的本地历史" aria-label="清除本地历史"><i data-lucide="trash-2"></i></button>
+                </div>
+              </div>
+              <div class="maintenance-status history-sync-status" id="tradeHistoryStatus" aria-live="polite">正在读取本地历史</div>
               <div class="history-filters">
                 <label><span>开始日期</span><input class="form-control form-control-sm" id="tradeHistoryStart" type="date"></label>
                 <label><span>结束日期</span><input class="form-control form-control-sm" id="tradeHistoryEnd" type="date"></label>
@@ -147,12 +168,14 @@
                 <button class="command-button btn btn-outline-secondary" id="tradeHistoryApply" type="button"><i data-lucide="list-filter"></i><span>筛选</span></button>
               </div>
               <div class="history-metrics" id="tradeHistoryMetrics"></div>
+              <div class="history-unassigned" id="tradeHistoryUnassigned"></div>
               <section class="history-chart-section" aria-labelledby="tradeHistoryChartTitle">
                 <div class="history-chart-heading"><div><span class="eyebrow">REALIZED PERFORMANCE</span><h3 id="tradeHistoryChartTitle">区间累计净盈亏</h3></div><div class="history-chart-controls"><div class="segmented-control btn-group" role="group" aria-label="盈亏曲线指标"><button class="btn btn-sm btn-primary active" type="button" data-history-metric="pnl" aria-pressed="true">USDT</button><button class="btn btn-sm btn-outline-secondary" type="button" data-history-metric="return" aria-pressed="false">收益率</button></div><label class="history-principal"><span>统计本金 USDT</span><input class="form-control form-control-sm" id="tradeHistoryPrincipal" type="number" min="0.01" step="any" placeholder="设置后显示收益率"></label><button class="icon-button btn btn-icon btn-outline-secondary" id="tradeHistorySavePrincipal" type="button" title="保存本金设置" aria-label="保存本金设置"><i data-lucide="save"></i></button></div></div>
                 <div class="history-chart" id="tradeHistoryChart" role="img" aria-label="已实现净盈亏曲线"></div>
               </section>
+              <div id="tradeHistoryAggregates" class="history-aggregates"></div>
               <div class="history-subtabs nav nav-tabs" role="tablist" aria-label="历史记录类型"><button class="trade-tab nav-link is-active active" type="button" data-history-kind="executions" aria-selected="true">成交明细</button><button class="trade-tab nav-link" type="button" data-history-kind="funding" aria-selected="false">资金费流水</button></div>
-              <div class="table-wrap large-table"><table class="table table-vcenter table-hover"><thead id="tradeHistoryHead"></thead><tbody id="tradeHistoryBody"></tbody></table><div class="empty-state is-hidden" id="tradeHistoryEmpty"><i data-lucide="activity"></i><strong>所选范围内暂无跟单成交</strong></div></div>
+              <div class="table-wrap large-table"><table class="table table-vcenter table-hover"><thead id="tradeHistoryHead"></thead><tbody id="tradeHistoryBody"></tbody></table><div class="empty-state is-hidden" id="tradeHistoryEmpty"><i data-lucide="activity"></i><strong>所选范围内暂无记录</strong></div></div>
               <div class="trade-record-pagination"><span class="toolbar-count" id="tradeHistoryPageSummary">0 条</span><div class="trade-record-page-controls"><label for="tradeHistoryPageSize">每页</label><select class="form-select form-select-sm" id="tradeHistoryPageSize"><option value="10">10</option><option value="20" selected>20</option><option value="50">50</option><option value="100">100</option></select><nav class="trade-record-page-nav" aria-label="历史成交分页"><ul class="pagination pagination-sm"><li class="page-item"><button class="page-link" id="tradeHistoryPrev" type="button" aria-label="上一页"><i data-lucide="chevron-left"></i></button></li><li class="page-item"><button class="page-link" id="tradeHistoryNext" type="button" aria-label="下一页"><i data-lucide="chevron-right"></i></button></li></ul></nav></div></div>
             </section>
             <section class="trade-tab-panel" id="tradePanelLog" role="tabpanel" aria-labelledby="tradeTabLog" data-trade-panel="log">

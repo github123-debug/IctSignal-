@@ -13,21 +13,25 @@ const appState = {
   tradeLog: [],
   tradeHistory: [],
   tradeHistorySummary: null,
-  tradeHistoryStatus: null,
   tradeHistoryPage: 1,
   tradeHistoryPageSize: 20,
   tradeHistoryTotal: 0,
   tradeHistoryKind: "executions",
   tradeHistoryMetric: "pnl",
   tradeHistoryLoading: false,
+  tradeHistoryRequest: 0,
   tradeRecords: [],
+  tradeRecordAlerts: [],
   tradeRecordsPage: 1,
   tradeRecordsPageSize: 20,
+  tradeRecordsSearch: "",
+  tradeRecordsStatus: "",
   tradeRecordsTotal: 0,
   tradeRecordsSelected: new Set(),
   tradeRecordsLoading: false,
   tradeRecordsDeleting: false,
   tradeRecordsRequest: 0,
+  recognizing: new Set(),
   tradeLoading: false,
   tradeTimer: null,
   maintenanceStatus: null,
@@ -41,6 +45,7 @@ const appState = {
 };
 
 let tgImageObserver = null;
+const tgMessageCards = new Map();
 
 const configLabels = {
   tg_listen_enabled: "群监听开关",
@@ -69,6 +74,10 @@ const configLabels = {
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
+function setText(element, text) {
+  if (element.textContent !== text) element.textContent = text;
+}
+
 function escapeHTML(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -80,6 +89,14 @@ function escapeHTML(value) {
 
 function initIcons(root = document) {
   if (window.lucide) window.lucide.createIcons({ attrs: { "stroke-width": 1.8 }, root });
+}
+
+function debounce(callback, delay) {
+  let timer;
+  return () => {
+    clearTimeout(timer);
+    timer = setTimeout(callback, delay);
+  };
 }
 
 async function api(path, options = {}) {
@@ -180,12 +197,13 @@ function renderTgStatus() {
   dot.classList.toggle("is-offline", !status.connected);
   const stateLabel = tgStateLabels[status.state] || status.state || "--";
   const badge = $("#processBadge");
-  badge.className = `process-status ${status.connected ? "is-online" : "is-offline"}`;
-  badge.innerHTML = `<span class="status-dot"></span><span>监听${escapeHTML(stateLabel)}</span>`;
+  const badgeClass = `process-status ${status.connected ? "is-online" : "is-offline"}`;
+  if (badge.className !== badgeClass) badge.className = badgeClass;
+  setText(badge.lastElementChild, stateLabel);
   const target = status.chat_title || status.chat || "未指定群组";
-  $("#tgStatusTitle").textContent = status.enabled
+  setText($("#tgStatusTitle"), status.enabled
     ? `${target} · ${stateLabel}`
-    : "群监听未启用";
+    : "群监听未启用");
   const bits = [];
   if (status.chat_id) bits.push(`ID ${status.chat_id}`);
   if (!status.enabled) bits.push("在 .env 设置 TG_LISTEN_ENABLED=true 并重启监控台");
@@ -194,9 +212,11 @@ function renderTgStatus() {
   if (status.proxy_configured) bits.push("已启用代理");
   if (status.last_message_at) bits.push(`最近 ${formatTime(status.last_message_at)}`);
   if (status.last_error) bits.push(status.last_error);
-  $("#tgStatusMeta").textContent = bits.join(" · ") || "--";
-  $("#tgCounts").textContent = `累计 ${status.message_count} · 今日 ${status.today_count}`;
-  $("#tgRestart").disabled = !status.enabled || !status.configured;
+  setText($("#tgStatusMeta"), bits.join(" · ") || "--");
+  setText($("#tgCounts"), `累计 ${status.message_count} · 今日 ${status.today_count}`);
+  const restart = $("#tgRestart");
+  const disabled = !status.enabled || !status.configured;
+  if (restart.disabled !== disabled) restart.disabled = disabled;
 }
 
 function tgMessageCard(message) {
@@ -231,42 +251,66 @@ function tgMessageCard(message) {
   </article>`;
 }
 
-function renderTgMessages() {
-  const query = $("#tgSearch").value.trim().toLowerCase();
-  const items = appState.tgMessages.filter((message) => {
-    if (!query) return true;
-    const haystack = `${message.sender_name || ""} ${message.sender_username || ""} ${message.text || ""}`;
-    return haystack.toLowerCase().includes(query);
-  });
-  if (tgImageObserver) tgImageObserver.disconnect();
-  $("#tgList").innerHTML = items.map(tgMessageCard).join("");
-  const images = $$("#tgList img[data-src]");
-  const loadImage = (image) => {
-    const source = image.dataset.src;
-    if (!source) return;
-    image.src = source;
-    image.removeAttribute("data-src");
-  };
-  if ("IntersectionObserver" in window) {
-    tgImageObserver = new IntersectionObserver((entries) => {
-      entries.forEach((entry) => {
-        if (entry.isIntersecting) {
-          loadImage(entry.target);
-          tgImageObserver.unobserve(entry.target);
-        }
-      });
+function loadTgImage(image) {
+  // A first request during listener startup can fail before Telegram is connected.
+  image.addEventListener("error", () => { image.dataset.retry = image.src; }, { once: true });
+  image.src = image.dataset.src;
+  image.removeAttribute("data-src");
+}
+
+function observeTgImage(image) {
+  if (!("IntersectionObserver" in window)) return loadTgImage(image);
+  if (!tgImageObserver) {
+    tgImageObserver = new IntersectionObserver((entries, observer) => {
+      for (const { target, isIntersecting } of entries) {
+        if (!isIntersecting || !target.isConnected || !target.dataset.src) continue;
+        observer.unobserve(target);
+        loadTgImage(target);
+      }
     }, { rootMargin: "600px 0px" });
-    images.forEach((image) => tgImageObserver.observe(image));
-  } else {
-    images.forEach(loadImage);
   }
-  $("#tgCount").textContent = `${items.length} 条消息`;
-  $("#tgList").classList.toggle("is-hidden", items.length === 0);
-  $("#tgEmpty").classList.toggle("is-hidden", items.length !== 0);
-  $("#tgEmptyText").textContent = appState.tgMessages.length
+  tgImageObserver.observe(image);
+}
+
+function renderTgMessages() {
+  const list = $("#tgList");
+  const query = $("#tgSearch").value.trim().toLowerCase();
+  const current = new Set(appState.tgMessages);
+  for (const [message, card] of tgMessageCards) {
+    if (current.has(message)) continue;
+    const image = $("img[data-src]", card);
+    if (image) tgImageObserver?.unobserve(image);
+    card.remove();
+    tgMessageCards.delete(message);
+  }
+  let count = 0;
+  appState.tgMessages.forEach((message, index) => {
+    let card = tgMessageCards.get(message);
+    if (!card) {
+      const template = document.createElement("template");
+      template.innerHTML = tgMessageCard(message);
+      card = template.content.firstElementChild;
+      list.insertBefore(card, list.children[index] || null);
+      tgMessageCards.set(message, card);
+      const image = $("img[data-src]", card);
+      if (image) observeTgImage(image);
+    }
+    const haystack = `${message.sender_name || ""} ${message.sender_username || ""} ${message.text || ""}`;
+    const visible = !query || haystack.toLowerCase().includes(query);
+    card.classList.toggle("is-hidden", !visible);
+    if (visible) count += 1;
+  });
+  setText($("#tgCount"), `${count} 条消息`);
+  list.classList.toggle("is-hidden", count === 0);
+  $("#tgEmpty").classList.toggle("is-hidden", count !== 0);
+  setText($("#tgEmptyText"), appState.tgMessages.length
     ? "没有匹配的消息"
-    : "暂无群消息";
+    : "暂无群消息");
   $("#tgMore").classList.toggle("is-hidden", !appState.tgHasMore || Boolean(query));
+}
+
+function tgMessageKey(message) {
+  return `${message.chat_id}:${message.message_id}`;
 }
 
 async function loadTg({ older = false } = {}) {
@@ -278,22 +322,30 @@ async function loadTg({ older = false } = {}) {
     if (generation !== appState.dataGeneration || appState.maintenanceBusy) return;
     appState.tgStatus = status;
     renderTgStatus();
+    if (status.connected) {
+      for (const image of $$("#tgList img[data-retry]")) {
+        image.src = image.dataset.retry;
+        delete image.dataset.retry;
+      }
+    }
     const last = appState.tgMessages[appState.tgMessages.length - 1];
     const suffix = older && last ? `&before_id=${last.message_id}` : "";
     const messages = await api(`/api/tg/messages?limit=${pageSize}${suffix}`);
     if (generation !== appState.dataGeneration || appState.maintenanceBusy) return;
-    const known = new Set(
-      appState.tgMessages.map((message) => `${message.chat_id}:${message.message_id}`),
-    );
-    messages.forEach((message) => {
-      const key = `${message.chat_id}:${message.message_id}`;
-      if (!known.has(key)) {
-        known.add(key);
-        appState.tgMessages.push(message);
-      }
-    });
-    appState.tgMessages.sort((a, b) => b.message_id - a.message_id);
-    appState.tgHasMore = messages.length === pageSize;
+    // Keep unchanged message objects and their loaded images across polls.
+    const known = new Map(appState.tgMessages.map((message) => [tgMessageKey(message), message]));
+    let changed = false;
+    for (const message of messages) {
+      const key = tgMessageKey(message);
+      const previous = known.get(key);
+      if (previous && Object.keys(message).every((field) => previous[field] === message[field])) continue;
+      known.set(key, message);
+      changed = true;
+    }
+    const hasMore = older || !last ? messages.length === pageSize : appState.tgHasMore;
+    if (last && !changed && hasMore === appState.tgHasMore) return;
+    appState.tgMessages = [...known.values()].sort((a, b) => b.message_id - a.message_id);
+    appState.tgHasMore = hasMore;
     renderTgMessages();
   } catch (error) {
     toast(error.message, true);
@@ -372,20 +424,27 @@ function tradeRecordTargets(record) {
 function tradeRecordBadge(value, kind) {
   const labels = {
     recognition: {
+      queued: "排队中", failed: "识别失败", expired: "已过期", ignored: "已忽略",
       pending_model: "待 Agent 确认", historical_preview: "历史预览", processing: "识别中", identified: "已识别", review: "待人工确认", error: "识别失败",
     },
     execution: {
+      queued: "排队中", processing: "处理中", failed: "失败", expired: "已过期", uncertain: "提交结果待核对",
+      success: "已执行", ignored: "已忽略", identified: "仅识别",
       not_submitted: "未提交", disabled: "已关闭", pending: "待成交", open: "持仓中",
       closed: "已平仓", cancelled: "入场单已取消", missed: "踏空已撤单", review: "待人工核对", unknown: "结果未知", error: "执行失败",
     },
     fill: {
       not_submitted: "未提交", unfilled: "未成交", partial: "部分成交", filled: "已成交", unknown: "未知",
     },
+    result: {
+      executed: "已执行", ignored: "已忽略", review: "待复核", failed: "失败", expired: "已过期",
+      processing: "处理中", uncertain: "提交结果待核对",
+    },
   };
   const normalized = value || "unknown";
   const label = labels[kind]?.[normalized] || normalized;
-  const warning = ["review", "error", "unknown", "pending_model", "historical_preview"].includes(normalized);
-  const ok = ["identified", "open", "closed", "filled"].includes(normalized);
+  const warning = ["review", "error", "unknown", "failed", "uncertain", "expired", "pending_model", "historical_preview"].includes(normalized);
+  const ok = ["identified", "open", "closed", "filled", "executed"].includes(normalized);
   return `<span class="trade-record-status ${warning ? "is-warn" : ok ? "is-ok" : ""}">${escapeHTML(label)}</span>`;
 }
 
@@ -414,6 +473,7 @@ function historyParams() {
     direction: $("#tradeHistoryDirection").value,
     action: $("#tradeHistoryAction").value,
     status: $("#tradeHistoryFilterStatus").value,
+    channel_only: $("#tradeHistoryScope").value,
   };
   Object.entries(fields).forEach(([key, value]) => { if (value) params.set(key, value); });
   return params;
@@ -470,29 +530,80 @@ function attributableUnrealizedPnl() {
 }
 
 function historyStatusText(status) {
-  const labels = { verified: "已核实", fee_pending: "费用待补齐", pnl_pending: "盈亏待补齐", review: "待核对", live: "官方实时", partial: "官方历史不完整", syncing: "读取中", complete: "官方实时", error: "读取失败", never: "尚未读取", uninitialized: "未配置账户" };
-  return labels[status] || status || "未知";
+  const labels = {
+    verified: "已核实", fee_pending: "费用待补齐", pnl_pending: "盈亏待补齐", review: "待核对",
+    partial: "同步未完成", syncing: "同步中", complete: "已同步", failed: "同步失败", error: "同步失败",
+    never: "尚未同步", uninitialized: "等待首次同步", missed: "踏空", cancelled: "已撤销",
+    closed: "已平仓", open: "持仓中", pending: "待成交",
+  };
+  return escapeHTML(labels[status] || status || "未知");
+}
+
+function historyTable(title, headers, rows) {
+  const headings = headers.map((label) => `<th>${label}</th>`).join("");
+  const body = rows.map((cells) => `<tr>${cells.map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("");
+  return `<section><h3>${title}</h3><div class="table-wrap"><table class="table table-vcenter">
+    <thead><tr>${headings}</tr></thead>
+    <tbody>${body || `<tr><td colspan="${headers.length}">暂无数据</td></tr>`}</tbody>
+  </table></div></section>`;
+}
+
+function renderHistoryBreakdown(summary) {
+  const signals = (summary.signals || []).map((row) => [
+    `#${escapeHTML(row.message_id ?? "--")}`, escapeHTML(row.contract), historyStatusText(row.status),
+    ["missed", "cancelled"].includes(row.status) ? "--" : row.net_pnl == null ? "待核对" : fmtMoney(row.net_pnl),
+  ]);
+  const symbols = (summary.by_symbol || []).map((row) => [
+    escapeHTML(row.contract || row.symbol), `${Number(row.verified_trades)} / ${Number(row.trades)}`,
+    row.win_rate_pct == null ? "--" : `${Number(row.win_rate_pct).toFixed(2)}%`,
+    fmtMoney(row.net_pnl), fmtMoney(row.max_win), fmtMoney(row.max_loss),
+  ]);
+  const daily = (summary.daily || []).map((row) => [escapeHTML(row.date), fmtMoney(row.net_pnl)]);
+  $("#tradeHistoryAggregates").innerHTML =
+    historyTable("频道信号 · 整笔盈亏", ["信号", "合约", "状态", "净盈亏"], signals)
+    + historyTable("频道已平仓信号 · 胜率按已核实整笔计算", ["合约", "已核实 / 总数", "胜率", "累计盈亏", "最大盈利", "最大亏损"], symbols)
+    + historyTable("日盈亏 · 北京时间", ["日期", "净盈亏"], daily.reverse());
+
+  const fund = $("#tradeHistoryUnassigned");
+  const count = Number(summary.unattributed_funding_count || 0);
+  const rows = (summary.unattributed_funding_rows || []).map((row) => [
+    formatTime(Number(row.event_ts) * 1000, true), escapeHTML(row.contract || "--"),
+    fmtMoney(row.amount), escapeHTML(row.currency), "待核对",
+  ]);
+  const scope = summary.statistics_scope === "channel" ? "不计入频道跟单" : "已计入全部账户";
+  fund.innerHTML = count ? `<details>
+    <summary>未归属资金费 ${fmtMoney(summary.unattributed_funding)} USDT · ${count} 笔 · ${scope}</summary>
+    ${historyTable("资金费核对", ["结算时间", "合约", "金额", "币种", "状态"], rows)}
+  </details>` : "";
 }
 
 function renderTradeHistory(summary, pageData) {
   const metrics = [
-    ["交易盈亏", summary?.trade_pnl, "USDT"], ["手续费净额", summary?.fees, "USDT"],
-    ["资金费净额", summary?.funding, "USDT"], ["已实现净盈亏", summary?.net_pnl, "USDT"],
-    ["未平仓浮动盈亏", attributableUnrealizedPnl(), "USDT"],
-    ["区间收益率", summary?.return_pct, "%"], ["待核对成交", summary?.incomplete_count, "笔"],
+    ["交易盈亏", summary.trade_pnl, "USDT"], ["手续费净额", summary.fees, "USDT"],
+    ["资金费净额", summary.funding, "USDT"], ["已实现净盈亏", summary.net_pnl, "USDT"],
+    ["频道浮动盈亏", attributableUnrealizedPnl(), "USDT"],
+    ["区间收益率", summary.return_pct, "%"], ["待核对记录", summary.incomplete_count, "笔"],
   ];
   $("#tradeHistoryMetrics").innerHTML = metrics.map(([label, value, unit]) => {
-    const numeric = Number(value);
-    const color = value != null && value !== "" && Number.isFinite(numeric) ? numeric >= 0 ? "positive" : "negative" : "";
-    const formatted = label === "待核对成交" ? (value ?? 0) : value == null ? "--" : `${fmtMoney(value)} ${unit}`;
+    const color = unit === "笔" || value == null ? "" : Number(value) >= 0 ? "positive" : "negative";
+    const formatted = value == null ? "--" : `${fmtMoney(value)} ${unit}`;
     return `<div class="history-metric"><span>${label}</span><strong class="${color}">${formatted}</strong></div>`;
   }).join("");
   renderHistoryChart(summary);
-  $("#tradeHistoryPrincipal").value = summary?.principal || "";
-  const sync = summary?.sync || appState.tradeHistoryStatus?.sync || {};
-  const lastSync = sync.synced_at ? ` · 读取时间 ${formatTime(sync.synced_at)}` : "";
-  const error = sync.error ? ` · ${escapeHTML(sync.error)}` : "";
-  $("#tradeHistoryStatus").textContent = `Gate 官方接口${sync.status === "partial" ? "部分返回" : "实时读取"} · 已核实 ${summary?.verified_count || 0} 笔 · 待补齐 ${summary?.incomplete_count || 0} 笔${lastSync}${error}`;
+  renderHistoryBreakdown(summary);
+  $("#tradeHistoryPrincipal").value = summary.principal || "";
+  const sync = summary.sync || {};
+  const range = sync.covered_from != null && sync.covered_to != null
+    ? `覆盖 ${formatTime(sync.covered_from * 1000, true)} 至 ${formatTime(sync.covered_to * 1000, true)}` : "暂无覆盖范围";
+  const incomplete = !sync.complete || sync.error || summary.incomplete_count;
+  const channel = summary.statistics_scope ? summary.statistics_scope === "channel" : $("#tradeHistoryScope").value === "true";
+  const status = $("#tradeHistoryStatus");
+  status.classList.toggle("is-blocked", Boolean(incomplete));
+  status.textContent = [
+    "本地历史", channel ? "仅频道跟单" : "全部账户（含手动交易）", range,
+    sync.synced_at ? `最近同步 ${formatTime(sync.synced_at, true)}` : "尚未成功同步",
+    incomplete ? "数据不完整" : "覆盖完整", sync.error,
+  ].filter(Boolean).join(" · ");
   const rows = pageData?.items || [];
   const head = $("#tradeHistoryHead");
   if (appState.tradeHistoryKind === "funding") {
@@ -513,7 +624,9 @@ function renderTradeHistory(summary, pageData) {
 }
 
 async function loadTradeHistory() {
-  if (appState.tradeHistoryLoading || appState.maintenanceBusy) return;
+  if (appState.maintenanceBusy) return;
+  const request = ++appState.tradeHistoryRequest;
+  const generation = appState.dataGeneration;
   appState.tradeHistoryLoading = true;
   const params = historyParams();
   params.set("page", String(appState.tradeHistoryPage));
@@ -521,28 +634,49 @@ async function loadTradeHistory() {
   params.set("kind", appState.tradeHistoryKind);
   try {
     const page = await api(`/api/trade/history?${params}`);
+    if (request !== appState.tradeHistoryRequest || generation !== appState.dataGeneration) return;
     appState.tradeHistory = page.items || [];
     appState.tradeHistoryTotal = page.total || 0;
     appState.tradeHistorySummary = page.summary || null;
-    appState.tradeHistoryStatus = { sync: page.summary?.sync || { status: "live" }, account_scope: page.summary?.account_scope };
     renderTradeHistory(page.summary || {}, page);
   } catch (error) {
-    $("#tradeHistoryStatus").textContent = `读取历史失败 · ${error.message}`;
+    if (request === appState.tradeHistoryRequest) $("#tradeHistoryStatus").textContent = `读取历史失败 · ${error.message}`;
   } finally {
-    appState.tradeHistoryLoading = false;
+    if (request === appState.tradeHistoryRequest) appState.tradeHistoryLoading = false;
   }
 }
 
 async function refreshTradeHistory() {
   const button = $("#tradeHistorySync");
-  button.disabled = true;
+  const clear = $("#tradeHistoryClear");
+  button.disabled = clear.disabled = true;
+  $("#tradeHistoryStatus").textContent = "正在同步 Gate 历史，以下仍为上次读取的本地记录";
   try {
-    await loadTradeHistory();
-    toast("已刷新 Gate 官方历史");
+    const result = await api("/api/trade/history/sync", { method: "POST" });
+    if (result.status === "complete") toast("历史同步完成");
+    else toast(result.error || "历史同步未完成，保留已缓存数据", true);
   } catch (error) {
     toast(error.message, true);
   } finally {
-    button.disabled = false;
+    await loadTradeHistory();
+    button.disabled = clear.disabled = false;
+  }
+}
+
+async function clearTradeHistory() {
+  if (!window.confirm("清除当前账户的全部本地成交和盈亏缓存？此操作不影响交易所，后续同步可重新获取。")) return;
+  const clear = $("#tradeHistoryClear");
+  const sync = $("#tradeHistorySync");
+  clear.disabled = sync.disabled = true;
+  try {
+    await api("/api/trade/history/clear", { method: "POST", body: JSON.stringify({ confirm: true }) });
+    appState.tradeHistoryPage = 1;
+    await loadTradeHistory();
+    toast("已清除本地成交和盈亏缓存");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    clear.disabled = sync.disabled = false;
   }
 }
 
@@ -630,15 +764,17 @@ function selectTradeRecords(ids, checked) {
 }
 
 async function loadTradeRecords(page = appState.tradeRecordsPage, pageSize = appState.tradeRecordsPageSize) {
-  if (appState.tradeRecordsLoading || appState.tradeRecordsDeleting || appState.maintenanceBusy) return;
+  if (appState.tradeRecordsDeleting || appState.maintenanceBusy) return;
   const request = ++appState.tradeRecordsRequest;
   const generation = appState.dataGeneration;
   appState.tradeRecordsLoading = true;
   updateTradeRecordControls();
   try {
-    const result = await api(`/api/trade/records/page?page=${page}&page_size=${pageSize}`);
+    const params = new URLSearchParams({ page: String(page), page_size: String(pageSize), search: appState.tradeRecordsSearch, status: appState.tradeRecordsStatus });
+    const result = await api(`/api/trade/records/page?${params}`);
     if (request !== appState.tradeRecordsRequest || generation !== appState.dataGeneration || appState.maintenanceBusy) return;
     appState.tradeRecords = result.items;
+    appState.tradeRecordAlerts = result.alerts || [];
     appState.tradeRecordsTotal = result.total;
     appState.tradeRecordsPage = result.page;
     appState.tradeRecordsPageSize = result.page_size;
@@ -703,43 +839,113 @@ function deleteTradeRecord(recordId) {
   if (Number.isInteger(recordId) && recordId > 0) return deleteTradeRecords([recordId]);
 }
 
+async function reclassifyTradeRecord(recordId) {
+  if (appState.recognizing.has(recordId)) return;
+  appState.recognizing.add(recordId);
+  renderTradeRecords();
+  try {
+    const result = await api(`/api/trade/records/${recordId}/recognize`, { method: "POST", body: "{}" });
+    if (["error", "failed"].includes(result.status)) {
+      toast(result.error || result.reason || "重新识别失败", true);
+    } else {
+      toast(result.status === "expired" ? "消息已过期，仅更新识别记录" : "重新识别完成，未执行交易");
+    }
+  } catch (error) {
+    toast(`重新识别失败 · ${error.message}`, true);
+  } finally {
+    appState.recognizing.delete(recordId);
+    await loadTradeRecords();
+    renderTradeRecords();
+  }
+}
+
+async function copyTradeMessage(recordId) {
+  const row = appState.tradeRecords.find((item) => Number(item.id) === recordId);
+  if (!row?.raw_text) return;
+  try {
+    await navigator.clipboard.writeText(row.raw_text);
+    toast("原文已复制");
+  } catch {
+    toast("浏览器未允许复制，请展开原文手动复制", true);
+  }
+}
+
+function recognitionSource(source) {
+  return { rule: "本地规则", llm: "LLM", fallback_llm: "备用 LLM", "备用 llm": "备用 LLM" }[source] || "--";
+}
+
+function manualRecognition(record) {
+  const manual = record.reclassification;
+  if (!manual?.at_ms) return "";
+  const { result = {}, metadata = {}, intent } = manual;
+  const outcome = result.reason || result.error || intent?.reason;
+  return `<div class="manual-recognition">
+    <strong>手动识别 · ${tradeRecordTime(manual.at_ms)}</strong>
+    <div>${recognitionSource(metadata.source)} · ${escapeHTML(intent?.action || result.status || "--")}</div>
+    ${outcome ? `<div>${escapeHTML(outcome)}</div>` : ""}
+    <div>LLM ${Number(metadata.attempts || 0)} 次 · ${Number(metadata.elapsed_ms || 0)} ms</div>
+  </div>`;
+}
+
 function renderTradeRecords() {
   const body = $("#tradeRecordsBody");
   const empty = $("#tradeRecordsEmpty");
   const records = appState.tradeRecords || [];
+  const expanded = new Set($$("details[open]", body).map((element) => element.dataset.original));
   $("#tradeRecordCount").textContent = `${appState.tradeRecordsTotal} 条`;
+  const notices = records.filter((row) => row.record_status === "failed"
+    || row.inbox_status === "uncertain" || row.reason?.includes("需人工核对持仓"));
+  const notice = $("#tradeRecordsNotice");
+  const alerts = appState.tradeRecordAlerts.map((item) => `${tradeRecordTime(item.created_ms)} · ${item.message}`);
+  const warnings = alerts.length ? alerts : notices.map((row) => `#${row.message_id} · ${row.reason || "需人工核对持仓"}`);
+  notice.classList.toggle("is-hidden", warnings.length === 0);
+  notice.textContent = warnings.join("\n");
   body.innerHTML = records.map((record) => {
-    const direction = record.direction ? String(record.direction).toUpperCase() : "--";
-    const takeProfits = tradeRecordTargets(record);
-    const rawText = String(record.raw_text || "");
+    const id = Number(record.id);
     const messageId = record.message_id == null ? "--" : `#${record.message_id}`;
-    const leverage = record.leverage == null ? "--" : `${escapeHTML(record.leverage)}x`;
-    const positionPct = record.position_pct == null ? "--" : `${escapeHTML(record.position_pct)}%`;
-    const requested = record.requested_size == null ? "--" : escapeHTML(record.requested_size);
-    const filled = record.filled_size == null ? "--" : escapeHTML(record.filled_size);
-    const orderId = record.entry_order_id == null ? "--" : escapeHTML(record.entry_order_id);
-    const canDelete = record.can_delete === true;
-    const deleteLabel = record.execution_status === "error" ? "删除执行失败记录" : record.execution_status === "review" ? "删除未提交复核记录" : "删除未提交记录";
+    const kind = { new: "新消息", reply: "回复", edit: "编辑" }[record.message_type] || "历史消息";
+    const target = record.reply_to_message_id ? ` → #${record.reply_to_message_id}` : "";
+    const direction = { long: "多", short: "空" }[record.direction] || "--";
+    const rawText = String(record.raw_text || "");
+    const source = recognitionSource(record.recognition_source);
+    const attempts = record.llm_attempts == null ? "" : `<span class="trade-record-sub">LLM ${Number(record.llm_attempts)} 次 · ${Number(record.llm_elapsed_ms || 0)} ms</span>`;
+    const canDelete = record.can_delete === true && !["uncertain", "queued", "processing"].includes(record.inbox_status);
     const action = record.can_review
       ? `<button class="icon-button btn btn-icon btn-outline-secondary" data-review-fingerprint="${escapeHTML(record.managed_fingerprint)}" data-review-env="${escapeHTML(record.env)}" type="button" title="核对结案" aria-label="核对结案"><i data-lucide="clipboard-check"></i></button>`
-      : canDelete ? `<button class="icon-button btn btn-icon btn-outline-danger trade-record-delete" data-record-id="${escapeHTML(record.id)}" data-deletable="true" type="button" title="${deleteLabel}" aria-label="${deleteLabel}"><i data-lucide="trash-2"></i></button>` : "--";
-    const checked = appState.tradeRecordsSelected.has(Number(record.id));
-    const selection = `<input class="trade-record-checkbox" type="checkbox" data-record-select="${escapeHTML(record.id)}" data-deletable="${canDelete}" aria-label="选择消息 ${escapeHTML(messageId)}" ${checked ? "checked" : ""} ${canDelete ? "" : 'disabled title="已提交或有关联受管订单，不能删除"'}>`;
-    const reasonText = String(record.reason || "");
-    const reason = reasonText ? `<span class="trade-record-reason" title="${escapeHTML(reasonText)}">${escapeHTML(reasonText)}</span>` : "";
-    const raw = rawText ? `<details class="trade-record-raw"><summary>原始消息</summary><pre>${escapeHTML(rawText)}</pre></details>` : "";
+      : canDelete ? `<button class="icon-button btn btn-icon btn-outline-danger trade-record-delete" data-record-id="${id}" data-deletable="true" type="button" title="删除未提交记录" aria-label="删除未提交记录"><i data-lucide="trash-2"></i></button>` : "";
+    const retrying = appState.recognizing.has(id);
+    const recognize = record.inbox_id && !["queued", "processing"].includes(record.inbox_status)
+      ? `<button class="btn btn-sm btn-outline-secondary" data-recognize-record="${id}" type="button" title="只更新记录，不执行交易" ${retrying ? "disabled" : ""}><i data-lucide="refresh-cw"></i>${retrying ? "识别中" : "重新识别"}</button>` : "";
+    const checked = appState.tradeRecordsSelected.has(id);
+    const selection = `<input class="trade-record-checkbox" type="checkbox" data-record-select="${id}" data-deletable="${canDelete}" aria-label="选择消息 ${escapeHTML(messageId)}" ${checked ? "checked" : ""} ${canDelete ? "" : 'disabled title="此记录不可删除"'}>`;
+    const raw = rawText ? `<div class="record-original">
+      <details data-original="${id}" class="trade-record-raw" ${expanded.has(String(id)) ? "open" : ""}><summary>展开原文</summary><pre>${escapeHTML(rawText)}</pre></details>
+      <button class="icon-button btn btn-icon btn-ghost-secondary" data-copy-message="${id}" type="button" title="复制原文" aria-label="复制原文"><i data-lucide="copy"></i></button>
+    </div>` : "";
+    const revisions = (record.revisions || []).length > 1 ? `<details class="trade-record-revisions"><summary>版本记录 · ${record.revisions.length}</summary>
+      ${(record.revisions || []).map((revision) => `<article><strong>${revision.kind === "edit" ? "编辑" : "收到"} · ${tradeRecordBadge(revision.status, "result")}</strong>
+        <span>${escapeHTML(revision.source || "未调用 LLM")} · ${Number(revision.attempts || 0)} 次 · ${Number(revision.elapsed_ms || 0)} ms</span>
+        <pre>${escapeHTML(revision.text || "[无文字内容]")}</pre></article>`).join("")}</details>` : "";
     return `<tr${checked ? ' class="is-selected"' : ""}>
       <td class="trade-record-select-cell">${selection}</td>
-      <td><time>${escapeHTML(tradeRecordTime(record.sent_at))}</time><span class="trade-record-sub">${escapeHTML(messageId)} · ${escapeHTML(record.signal_code || "消息")}</span>${raw}</td>
-      <td><strong>${escapeHTML(record.contract || "--")}</strong><span class="trade-record-sub">${escapeHTML(direction)} · ${escapeHTML(record.action || "--")}</span></td>
-      <td>${escapeHTML(tradeRecordEntry(record))}<span class="trade-record-sub">${escapeHTML(record.order_type || "--")}</span></td>
-      <td>${escapeHTML(tradeRecordPrice(record.sl))}<span class="trade-record-sub">TP ${escapeHTML(takeProfits)}</span></td>
-      <td>${leverage}<span class="trade-record-sub">${positionPct}</span></td>
-      <td>${tradeRecordBadge(record.recognition_status, "recognition")}</td>
-      <td>${tradeRecordBadge(record.execution_status, "execution")}<span class="trade-record-sub">${tradeRecordBadge(record.fill_status, "fill")}</span></td>
-      <td>${requested}<span class="trade-record-sub">${filled}</span></td>
-      <td>${orderId}${reason}</td>
-      <td>${action}</td>
+      <td><time>${escapeHTML(tradeRecordTime(record.sent_at))}</time>
+        <span class="trade-record-sub">${escapeHTML(messageId)} · ${kind}${escapeHTML(target)}</span>${raw}${revisions}</td>
+      <td>${tradeRecordBadge(record.record_status, "result")}
+        <span class="trade-record-reason ${notices.includes(record) ? "negative" : ""}">${escapeHTML(record.reason || "")}</span>
+        ${record.processed_ms ? `<span class="trade-record-sub">处理于 ${tradeRecordTime(record.processed_ms)}</span>` : ""}
+        ${manualRecognition(record)}</td>
+      <td>${source} ${tradeRecordBadge(record.recognition_status, "recognition")}${attempts}</td>
+      <td><strong>${escapeHTML(record.contract || "--")}</strong> ${direction}
+        <span class="trade-record-sub">${escapeHTML(record.action || "--")}</span>${escapeHTML(record.signal_code || "")}</td>
+      <td>${escapeHTML(tradeRecordEntry(record))} ${escapeHTML(record.order_type || "")}
+        <span class="trade-record-sub">SL ${tradeRecordPrice(record.sl)} · TP ${tradeRecordTargets(record)}</span></td>
+      <td>${record.leverage == null ? "--" : `${escapeHTML(record.leverage)}x`}
+        <span class="trade-record-sub">${record.position_pct == null ? "--" : `${escapeHTML(record.position_pct)}%`}</span></td>
+      <td>${tradeRecordBadge(record.execution_status, "execution")}
+        <span class="trade-record-sub">${tradeRecordBadge(record.fill_status, "fill")}</span>
+        ${record.entry_order_id ? `<span class="trade-record-sub">单号 ${escapeHTML(record.entry_order_id)}</span>` : ""}</td>
+      <td>${escapeHTML(record.requested_size ?? "--")} / ${escapeHTML(record.filled_size ?? "--")}</td>
+      <td><div class="record-commands">${recognize}${action}</div></td>
     </tr>`;
   }).join("");
   body.closest("table").classList.toggle("is-hidden", records.length === 0);
@@ -932,7 +1138,9 @@ async function executeMaintenance() {
     });
     appState.tgMessages = [];
     appState.tgHasMore = false;
+    renderTgMessages();
     appState.tradeRecords = [];
+    appState.tradeRecordAlerts = [];
     appState.tradeRecordsTotal = 0;
     appState.tradeRecordsPage = 1;
     appState.tradeRecordsSelected.clear();
@@ -1085,7 +1293,7 @@ async function loadTrade() {
   const generation = appState.dataGeneration;
   appState.tradeLoading = true;
   try {
-    await loadTradeRecords();
+    if (!appState.tradeRecordsLoading) await loadTradeRecords();
     if (generation !== appState.dataGeneration || appState.maintenanceBusy) return;
 
     let status;
@@ -1262,7 +1470,7 @@ async function cancelTradePriceOrder(orderId) {
 
 function toast(message, isError = false) {
   const element = document.createElement("div");
-  element.className = `toast ${isError ? "is-error" : ""}`;
+  element.className = `toast show ${isError ? "is-error" : ""}`;
   element.innerHTML = `<i data-lucide="${isError ? "circle-alert" : "circle-check"}"></i><span>${escapeHTML(message)}</span>`;
   $("#toastRegion").appendChild(element);
   initIcons(element);
@@ -1272,14 +1480,17 @@ function toast(message, isError = false) {
 async function refreshAll(showFeedback = false) {
   if (appState.refreshing) return;
   appState.refreshing = true;
-  $("#refreshButton").classList.add("is-spinning");
+  if (showFeedback) $("#refreshButton").classList.add("is-spinning");
   try {
     const [config, tgStatus] = await Promise.all([
       api("/api/config"), api("/api/tg/status"),
     ]);
-    Object.assign(appState, { config, tgStatus });
-    $("#syncTime").textContent = formatTime(new Date().toISOString());
-    renderConfig();
+    if (JSON.stringify(appState.config) !== JSON.stringify(config)) {
+      appState.config = config;
+      renderConfig();
+    }
+    appState.tgStatus = tgStatus;
+    setText($("#syncTime"), formatTime(new Date().toISOString()));
     renderTgStatus();
     if (showFeedback) toast("数据已刷新");
   } catch (error) {
@@ -1288,7 +1499,7 @@ async function refreshAll(showFeedback = false) {
     $("#processBadge").innerHTML = '<span class="status-dot"></span><span>连接失败</span>';
   } finally {
     appState.refreshing = false;
-    $("#refreshButton").classList.remove("is-spinning");
+    if (showFeedback) $("#refreshButton").classList.remove("is-spinning");
   }
 }
 
@@ -1348,6 +1559,16 @@ function initEvents() {
   $$('[data-trade-tab]').forEach((button) => button.addEventListener("click", () => switchTradeTab(button.dataset.tradeTab)));
   $("#tradeHistoryApply").addEventListener("click", () => { appState.tradeHistoryPage = 1; loadTradeHistory(); });
   $("#tradeHistorySync").addEventListener("click", refreshTradeHistory);
+  $("#tradeHistoryClear").addEventListener("click", clearTradeHistory);
+  $("#tradeHistoryScope").addEventListener("change", () => { appState.tradeHistoryPage = 1; loadTradeHistory(); });
+  const filterRecords = () => {
+    appState.tradeRecordsSearch = $("#tradeRecordsSearch").value.trim();
+    appState.tradeRecordsStatus = $("#tradeRecordsStatus").value;
+    appState.tradeRecordsSelected.clear();
+    loadTradeRecords(1);
+  };
+  $("#tradeRecordsSearch").addEventListener("input", debounce(filterRecords, 250));
+  $("#tradeRecordsStatus").addEventListener("change", filterRecords);
   $("#tradeHistorySavePrincipal").addEventListener("click", saveTradeHistoryPrincipal);
   $("#tradeHistoryExport").addEventListener("click", () => {
     const params = historyParams();
@@ -1397,6 +1618,10 @@ function initEvents() {
     if (review) openManagedReview(review.dataset.reviewFingerprint, review.dataset.reviewEnv);
     const button = event.target.closest(".trade-record-delete");
     if (button) deleteTradeRecord(Number(button.dataset.recordId));
+    const recognize = event.target.closest("[data-recognize-record]");
+    if (recognize) reclassifyTradeRecord(Number(recognize.dataset.recognizeRecord));
+    const copy = event.target.closest("[data-copy-message]");
+    if (copy) copyTradeMessage(Number(copy.dataset.copyMessage));
   });
   $("#tradeRecordsBody").addEventListener("change", (event) => {
     const checkbox = event.target.closest("[data-record-select]");
@@ -1448,8 +1673,6 @@ function initEvents() {
     updateMaintenanceConfirmation();
   });
   $("#tgLoadMore").addEventListener("click", () => loadTg({ older: true }));
-  const modeStatus = $("#rangeModeStatus");
-  if (modeStatus) modeStatus.textContent = "中点一笔限价";
   $("#tradeRefreshBtn").addEventListener("click", loadTrade);
   $("#tradeSubmit").addEventListener("click", submitTradeOrder);
   $("#tradePositionsBody").addEventListener("click", (event) => {

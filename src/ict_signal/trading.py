@@ -7,6 +7,7 @@ import json
 import math
 import re
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -20,6 +21,16 @@ from .storage import SignalStore
 
 # Gate 的合约说明列出 7 天有效期，API v4 未公布 expiration 的数值上限。
 PRICE_ORDER_EXPIRATION_SECONDS = 7 * 24 * 60 * 60
+
+
+@dataclass
+class SignalDeadline:
+    expires_ms: int
+    rejected: bool = False
+
+
+# Only the current task's ordinary signal orders inherit this deadline.
+signal_deadline: ContextVar[SignalDeadline | None] = ContextVar("signal_deadline", default=None)
 
 
 class TradingError(RuntimeError):
@@ -163,6 +174,11 @@ class GateFuturesClient:
     ) -> Any:
         if self.read_only and method.upper() != 'GET':
             raise TradingError('账户只读模式：禁止下单、撤单或修改仓位')
+        deadline = signal_deadline.get()
+        if (deadline and method == "POST" and path == "/futures/usdt/orders"
+                and int(time.time() * 1000) > deadline.expires_ms):
+            deadline.rejected = True
+            raise TradingError("频道消息已过期，未提交订单", label="SIGNAL_EXPIRED")
         query = urlencode(sorted((params or {}).items()))
         path_query = path + (f"?{query}" if query else "")
         body = json.dumps(json_body, separators=(",", ":")) if json_body is not None else ""
@@ -362,11 +378,16 @@ class GateFuturesClient:
         return await self._request("GET", "/futures/usdt/orders", params=params, retry=True)
 
     async def get_personal_trades(self, start: int, end: int, *, limit: int = 1000,
-                                  offset: int = 0, contract: str | None = None) -> Any:
+                                  offset: int = 0, contract: str | None = None,
+                                  decimal_sizes: bool = False) -> Any:
         params: dict[str, Any] = {"from": start, "to": end, "limit": limit, "offset": offset}
         if contract:
             params["contract"] = contract
-        return await self._request("GET", "/futures/usdt/my_trades_timerange", params=params, retry=True)
+        return await self._request("GET", "/futures/usdt/my_trades_timerange", params=params, retry=True,
+                                   extra_headers={"X-Gate-Size-Decimal": "1"} if decimal_sizes else None)
+
+    async def get_history_trades(self, start: int, end: int, *, limit: int, offset: int) -> Any:
+        return await self.get_personal_trades(start, end, limit=limit, offset=offset, decimal_sizes=True)
 
     async def get_account_book(self, start: int, end: int, *, limit: int = 1000,
                                offset: int = 0) -> Any:

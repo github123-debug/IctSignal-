@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import re
 import time
@@ -8,9 +9,10 @@ from dataclasses import asdict, replace
 from typing import Any
 
 from .config import Settings
-from .llm import LLMError
-from .trade_records import explicit_reentry
-from .trading import explain_trading_error
+from .llm import LLMClient, LLMError
+from .trade_records import explicit_reentry, signal_preview_issues
+from .rules import classify_rule
+from .trading import SignalDeadline, TradeIntent, signal_deadline
 from .storage import SignalStore
 
 STALE_MESSAGE_WINDOW_MS = 300_000
@@ -27,14 +29,18 @@ class MessageTrader:
     def __init__(self, settings: Settings, store: SignalStore, llm: Any, executor: Any,
                  *, recognize_only: bool = False) -> None:
         self.settings, self.store, self.llm, self.executor = settings, store, llm, executor
-        self.enabled = settings.auto_trade_enabled and settings.trading_enabled
+        self.env = getattr(settings, "trading_scope", getattr(settings, "trading_env", "demo"))
+        self.enabled = settings.auto_trade_enabled and settings.trading_enabled and not recognize_only
         self.recognize_only = recognize_only
-        self._lock = asyncio.Lock()
         self._execution_lock = asyncio.Lock()
         self._processed = self._traded = 0
         self._last_error: str | None = None
         self._last_intent = None
         self._monitor_task: asyncio.Task | None = None
+        self._worker_task = None
+        self._jobs = set()
+        self._last_usage = {}
+        self.on_execution = None
         self._baseline_ms = int(time.time() * 1000)
 
     def status(self) -> dict[str, Any]:
@@ -45,12 +51,15 @@ class MessageTrader:
             "processed": self._processed, "traded": self._traded,
             "last_error": self._last_error,
             "last_intent": asdict(self._last_intent) if self._last_intent else None,
-            "llm_usage": getattr(self.llm, "last_usage", {}),
+            "llm_usage": self._last_usage,
             "llm_runtime": runtime_info() if callable(runtime_info) else {},
         }
 
     async def start(self) -> None:
-        if not self.enabled:
+        if getattr(self.store, 'automation', None) is not None and self._worker_task is None:
+            self.store.automation.recover_interrupted(self.env)
+            self._worker_task = asyncio.create_task(self._consume(), name="channel-inbox-worker")
+        if not self.enabled or self.executor is None:
             return
         async with self._execution_lock:
             if self._monitor_task is not None:
@@ -58,7 +67,43 @@ class MessageTrader:
             await self.executor.check_open_stops()
             self._monitor_task = asyncio.create_task(self._monitor(), name="managed-trade-monitor")
 
+    async def _consume(self) -> None:
+        # Admission follows inbox order. Independent recognition prevents one slow
+        # model call from holding up a later local close/reduce instruction.
+        while True:
+            if len(self._jobs) < 8:
+                item = self.store.automation.next_message(self.env)
+                if item:
+                    job = asyncio.create_task(self._process(item['payload'], item['id']))
+                    self._jobs.add(job)
+                    job.add_done_callback(self._job_finished)
+                    await asyncio.sleep(0)
+                    continue
+            await asyncio.sleep(0.05)
+
+    def _job_finished(self, job: asyncio.Task) -> None:
+        self._jobs.discard(job)
+        if not job.cancelled() and job.exception():
+            self._last_error = f"收件箱处理异常 {type(job.exception()).__name__}，请核对持仓"
+
+    async def reclassify(self, inbox_id: int) -> dict:
+        row = self.store.connection.execute('SELECT * FROM channel_inbox WHERE id=? AND env=?',
+            (inbox_id, self.settings.trading_scope)).fetchone()
+        if row is None:
+            raise ValueError('消息记录不存在')
+        if row['status'] in {'queued', 'processing'}:
+            raise ValueError('消息正在处理中')
+        return await self._process(json.loads(row['payload']), inbox_id, manual=True)
+
     async def stop(self) -> None:
+        if self._worker_task:
+            self._worker_task.cancel()
+            await asyncio.gather(self._worker_task, return_exceptions=True)
+            self._worker_task = None
+        for job in self._jobs:
+            job.cancel()
+        await asyncio.gather(*self._jobs, return_exceptions=True)
+        self._jobs.clear()
         if self._monitor_task:
             self._monitor_task.cancel()
             try:
@@ -96,7 +141,7 @@ class MessageTrader:
         return source
 
     async def _reply_context(self, context: dict, chat_id: int, reply_id: int,
-                             message_id: int, message_text: str = "") -> None:
+                             message_id: int, message_text: str = "", *, refresh_live: bool = True) -> None:
         context["reply_to_message_id"] = reply_id
         context["reply"] = self.store.tg_message(chat_id, reply_id) if reply_id < message_id else None
         if context["reply"] is not None:
@@ -104,11 +149,16 @@ class MessageTrader:
         original = context["reply"]
         seen = {message_id}
         trades = context.get("managed_trades", [])
-        targets = {}
+        targets, ambiguous = {}, set()
         for row in trades:
             for alias in row.get("alias_message_ids", [row.get("message_id")]):
                 if type(alias) is int:
-                    targets.setdefault(alias, row)
+                    previous = targets.setdefault(alias, row)
+                    if previous.get("fingerprint") != row.get("fingerprint"):
+                        ambiguous.add(alias)
+        if reply_id >= message_id or reply_id in ambiguous:
+            context["reply_context_complete"] = False
+            return
         target = targets.get(reply_id)
         chain_text: list[str] = [message_text]
         for _ in range(16):
@@ -116,6 +166,9 @@ class MessageTrader:
                 break
             parent_text = str(original.get("text") or "")
             chain_text.append(parent_text)
+            if original["message_id"] in ambiguous:
+                context["reply_context_complete"] = False
+                return
             target = target or targets.get(int(original["message_id"]))
             # A numbered signal can itself reply to an older trade. Never inherit
             # that ancestor's position if the nearer signal was not executed.
@@ -164,7 +217,7 @@ class MessageTrader:
                 context["reply_context_complete"] = False
                 return
             refresh = getattr(getattr(self, "executor", None), "refresh_reply_target", None)
-            if callable(refresh):
+            if refresh_live and callable(refresh):
                 try:
                     refreshed = await refresh(target["fingerprint"])
                 except Exception:
@@ -194,108 +247,195 @@ class MessageTrader:
         )
 
     async def handle_deleted_messages(self, chat_id: int, message_ids: tuple[int, ...]) -> None:
-        if not self.enabled:
+        if not self.enabled or self.executor is None:
             return
-        async with self._lock:
-            async with self._execution_lock:
-                for message_id in message_ids:
-                    result = await self.executor.cancel_deleted_message(chat_id, message_id)
-                    if result and result.get("status") == "cancelled":
-                        self._last_error = None
+        async with self._execution_lock:
+            for message_id in message_ids:
+                result = await self.executor.cancel_deleted_message(chat_id, message_id)
+                if result and result.get("status") == "cancelled":
+                    self._last_error = None
 
     async def handle(self, message: dict[str, Any]) -> dict[str, Any]:
-        if not self.enabled and not self.recognize_only:
-            return {"status": "disabled"}
-        text = str(message.get("text") or "").strip()
-        chat_id, message_id = message.get("chat_id"), message.get("message_id")
-        sent_ts = message.get("sent_ts")
-        if not text or type(chat_id) is not int or type(message_id) is not int or not sent_ts:
+        """Process a direct submission using the same claim and safety gates as the worker."""
+        message = dict(message)
+        legacy = message.pop("_legacy_callback", False)
+        if any(type(message.get(key)) is not int for key in ("chat_id", "message_id")):
             return {"status": "skipped", "reason": "invalid_message"}
-        event_ts = message.get("edited_ts") or sent_ts
-        if event_ts < self._baseline_ms or _expired(event_ts):
-            return {"status": "skipped", "reason": "historical_or_stale"}
-        if message.get("edited_ts") and not message.get("reply_to_message_id"):
-            return {"status": "skipped", "reason": "edited_opening"}
-        if self.settings.tg_listen_chat.lstrip("-").isdigit():
-            if chat_id != int(self.settings.tg_listen_chat):
-                return {"status": "skipped", "reason": "other_channel"}
-        async with self._lock:
-            if _expired(event_ts):
-                return {"status": "skipped", "reason": "historical_or_stale"}
-            env = getattr(self.settings, "trading_scope", self.settings.trading_env)
-            claimed = self.store.claim_agent_message(env, chat_id, message_id)
-            if not claimed and not message.get("edited_ts"):
-                return {"status": "duplicate"}
-            revision_id = self.store.automation.claim_revision(env, message)
-            if revision_id is None:
-                return {"status": "duplicate"}
-            intent = None
-            model_called = False
+        item_id = self.store.automation.claim_revision(self.env, message)
+        if item_id is None:
+            return {"status": "duplicate"}
+        return await self._process(message, item_id, legacy=legacy)
+
+    async def _context(self, message: dict, *, live: bool) -> dict:
+        chat, mid = message["chat_id"], message["message_id"]
+        if live:
+            context = await self.executor.context(chat, reconcile=False)
+        else:
+            context = {"env": self.env, "chat_id": chat, "managed_trades": self.store.managed_trades(self.env, chat)}
+        history = self.store.tg_messages(limit=20, before_id=mid, chat_id=chat)
+        context["history"] = [dict(row) for row in reversed(history)]
+        if message.get("reply_to_message_id"):
+            await self._reply_context(context, chat, message["reply_to_message_id"], mid,
+                                      message.get("text") or "", refresh_live=live)
+        return context
+
+    @staticmethod
+    def _validate_intent(intent: TradeIntent, context: dict, message: dict) -> TradeIntent:
+        issues = []
+        if message.get("edited_ts") and intent.action in {"open", "reopen", "add"}:
+            issues.append("编辑消息禁止开仓或加仓")
+        if intent.action in {"open", "reopen"}:
+            if intent.contract.split("_")[0] in {"XAU", "XAG", "XAUUSD", "XAGUSD", "GOLD", "SILVER"}:
+                issues.append("黄金白银禁止自动开仓")
+            payload = asdict(intent)
+            payload["entry_min"] = intent.entry_min or intent.price
+            payload["entry_max"] = intent.entry_max or intent.price
+            payload["take_profits"] = intent.take_profits or ([intent.tp] if intent.tp else [])
+            if payload["entry_min"] and payload["entry_max"] and intent.sl:
+                issues.extend(signal_preview_issues(payload))
+        if intent.is_trading and intent.action not in {"ignore", "review", "open"}:
+            matches = [row for row in context.get("managed_trades", [])
+                       if intent.target_fingerprint and row.get("fingerprint") == intent.target_fingerprint]
+            if len(matches) != 1 or matches[0].get("contract") != intent.contract:
+                issues.append("无法定位唯一目标或合约不符")
+        if context.get("reply_to_message_id") and intent.is_trading:
+            if (not context.get("reply_context_complete")
+                    or intent.target_fingerprint != context.get("reply_target_fingerprint")):
+                issues.append("回复链或目标持仓不完整")
+        if issues:
+            return replace(intent, action="review", requires_review=True,
+                           reason="；".join(filter(None, [intent.reason, *issues])))
+        return intent
+
+    def _withdrawn(self, message: dict) -> bool:
+        chat, mid = message["chat_id"], message["message_id"]
+        if self.store.tg_get_state(f"deleted:{chat}:{mid}") or self.store.message_was_cleared(chat, mid):
+            return True
+        current = self.store.tg_message(chat, mid)
+        if current and current.get("edited_ts") and (
+                not message.get("edited_ts") or current.get("text") != message.get("text")):
+            return True
+        if message.get("grouped_id"):
+            return bool(self.store.connection.execute(
+                "SELECT 1 FROM tg_messages m JOIN tg_state s ON s.key='deleted:'||m.chat_id||':'||m.message_id "
+                "WHERE m.chat_id=? AND m.grouped_id=? LIMIT 1", (chat, message["grouped_id"])).fetchone())
+        return False
+
+    @staticmethod
+    def _expiry(text: str, intent: TradeIntent | None) -> dict:
+        reason = "消息已超过五分钟有效期或时间异常，未执行"
+        if (intent and intent.action in {"close", "close_all", "reduce", "early_reduce", "take_profit_step",
+                                         "move_stop", "update_params"}) or re.search(
+                r"全平|清仓|平仓|平掉|出局|离场|减仓|减持|先吃|止损|止盈|保本|保护|tp\s*\d|close|reduce|stop", text, re.I):
+            reason += "，需人工核对持仓"
+        return {"status": "expired", "reason": reason}
+
+    async def _decide(self, message: dict, intent: TradeIntent, *, manual: bool) -> dict:
+        if _expired(message["sent_ts"]):
+            return self._expiry(message.get("text") or "", intent)
+        if not intent.is_trading or intent.action == "ignore":
+            return {"status": "ignored", "reason": intent.reason or "无交易指令"}
+        if intent.requires_review or intent.action == "review" or intent.confidence < self.settings.auto_trade_min_confidence:
+            return {"status": "review", "reason": intent.reason or "置信度不足或指令不完整"}
+        if manual or not self.enabled or self.executor is None:
+            return {"status": "identified", "reason": "仅识别并记录，未提交交易所"}
+        async with self._execution_lock:
+            if _expired(message["sent_ts"]):
+                return self._expiry(message.get("text") or "", intent)
+            await self.executor.reconcile()
+            if self._withdrawn(message):
+                return {"status": "review", "reason": "原消息已删除或变更，未执行"}
+            if _expired(message["sent_ts"]):
+                return self._expiry(message.get("text") or "", intent)
+            deadline = SignalDeadline(message["sent_ts"] + STALE_MESSAGE_WINDOW_MS)
+            token = signal_deadline.set(deadline)
             try:
-                reply_id = message.get("reply_to_message_id")
-                if self.enabled:
-                    async with self._execution_lock:
-                        if reply_id:
-                            context = await self.executor.context(chat_id, reconcile=False)
-                        else:
-                            await self.executor.reconcile()
-                            context = await self.executor.context(chat_id)
-                else:
-                    context = {'env': env, 'chat_id': chat_id,
-                               'managed_trades': self.store.managed_trades(env, chat_id)}
-                history = [dict(row) for row in self.store.tg_messages(
-                    limit=20, before_id=message_id, chat_id=chat_id)]
-                context["history"] = list(reversed(history))
-                if reply_id:
-                    await self._reply_context(context, chat_id, reply_id, message_id, text)
-                    if not context["reply_context_complete"]:
-                        raise LLMError("Reply context incomplete: original signal or exchange position unavailable")
-                model_called = True
-                intent = await self.llm.classify(text, context=context)
-                if message.get("edited_ts") and intent.action in {"open", "reopen", "add"}:
-                    intent = replace(intent, action="review", requires_review=True,
-                                     reason="Edited replies cannot open or add exposure")
-                self._processed += 1
-                self._last_intent = intent
-                if not intent.is_trading or intent.action == "ignore":
-                    result = {"status": "ignored"}
-                elif intent.requires_review or intent.confidence < self.settings.auto_trade_min_confidence:
-                    result = {"status": "review", "reason": intent.reason or "Low confidence or incomplete instruction"}
-                elif not self.enabled:
-                    result = {'status': 'identified', 'reason': '交易开关关闭：已识别并记录，未提交交易所'}
-                else:
-                    async with self._execution_lock:
-                        await self.executor.reconcile()
-                        if _expired(event_ts):
-                            result = {"status": "review", "reason": "消息在等待识别或账户核对期间已过期，未执行"}
-                        else:
-                            result = await self.executor.execute(f"tg:{chat_id}:{message_id}", intent)
-                if result.get("status") == "success":
-                    self._traded += 1
-                if result.get("status") in {"success", "pending", "open", "closed", "cancelled", "identified", "missed"}:
-                    self._last_error = None
-                if result.get("status") in {"error", "unknown", "review"}:
-                    self._last_error = explain_trading_error(
-                        result.get("error") or result.get("reason") or result["status"]
-                    )
-            except asyncio.CancelledError:
-                # Persistent 'processing' is intentionally not replayed after a crash.
-                raise
+                result = await self.executor.execute(f"tg:{message['chat_id']}:{message['message_id']}", intent)
+                return self._expiry(message.get("text") or "", intent) if deadline.rejected else result
             except Exception as exc:
-                self._last_error = explain_trading_error(
-                    str(exc) if isinstance(exc, LLMError) else type(exc).__name__
-                )
-                result = {"status": "error", "error": self._last_error}
-            if intent is not None and intent.is_trading:
-                self.store.save_channel_trade_record(env, message, asdict(intent),
-                    recognition_status='review' if intent.requires_review else 'identified',
-                    execution_status=result['status'],
-                    reason=str(result.get('reason') or result.get('error') or ''))
-            self.store.finish_agent_message(env, chat_id, message_id, result["status"],
-                                            asdict(intent) if intent else None, result,
-                                            llm_metadata=getattr(self.llm, "last_usage", {}) if model_called else {})
-            self.store.automation.finish(revision_id, result, asdict(intent) if intent else None)
-            self.store.record_trade_log(env, "agent_decision", intent.contract if intent else "",
-                {"chat_id": chat_id, "message_id": message_id, "intent": asdict(intent) if intent else None},
-                status=result["status"], message=str(result.get("reason") or result.get("error") or ""))
+                if deadline.rejected:
+                    return self._expiry(message.get("text") or "", intent)
+                return {"status": "unknown", "reason": f"提交结果未知 ({type(exc).__name__})，需人工核对持仓"}
+            finally:
+                signal_deadline.reset(token)
+                if self.on_execution:
+                    self.on_execution()
+
+    async def _process(self, message: dict, item_id: int, *, manual: bool = False, legacy: bool = False) -> dict:
+        text = str(message.get("text") or "").strip()
+        chat, mid = message["chat_id"], message["message_id"]
+        sent = message.get("sent_ts") or 0
+        metadata = {"source": "rule", "attempts": 0, "elapsed_ms": 0}
+        intent = None
+        model_called = False
+        try:
+            target = self.settings.tg_listen_chat
+            if target.lstrip("-").isdigit() and chat != int(target):
+                result = {"status": "ignored", "reason": "非当前监听频道"}
+            elif _expired(sent) and not manual:
+                intent = classify_rule(text)
+                result = self._expiry(text, intent)
+            elif not manual and self._withdrawn(message):
+                result = {"status": "review", "reason": "原消息已删除或变更，未执行"}
+            else:
+                # Manual review must not call reconcile or refresh_reply_target. Both
+                # may change managed orders, even without a call to execute().
+                live = self.enabled and self.executor is not None and not manual
+                context = await self._context(message, live=live)
+                intent = classify_rule(text, context)
+                # Explicit legacy callbacks retain their configured model for
+                # entries and compound notices. Dashboard admission never uses it.
+                if (legacy and self.llm and intent and intent.action in {"open", "early_reduce"}
+                        and (not message.get("reply_to_message_id") or context.get("reply_context_complete"))):
+                    intent = None
+                if intent is None and message.get("reply_to_message_id") and not context.get("reply_context_complete"):
+                    intent = TradeIntent(True, "review", "", requires_review=True, reason="无法唯一核实回复目标或持仓")
+                if intent is None:
+                    if not self.llm:
+                        metadata["source"] = None
+                        raise LLMError("LLM 未配置，规则无法确定，未执行")
+                    remaining = (sent + STALE_MESSAGE_WINDOW_MS) / 1000 - time.time()
+                    budget = 90 if manual else min(90, remaining)
+                    if budget <= 0:
+                        raise LLMError("消息已过期")
+                    model_called = True
+                    if isinstance(self.llm, LLMClient):
+                        intent = await self.llm.classify(text, context=context, budget_seconds=budget)
+                    else:
+                        async with asyncio.timeout(budget):
+                            intent = await self.llm.classify(text, context=context)
+                intent = self._validate_intent(intent, context, message)
+                result = await self._decide(message, intent, manual=manual)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, LLMError) else type(exc).__name__
+            result = self._expiry(text, intent) if _expired(sent) and not manual else {"status": "error", "error": reason}
+        if model_called:
+            metadata = {"source": "llm", "attempts": 1, "elapsed_ms": 0, **getattr(self.llm, "last_usage", {})}
+            self._last_usage = metadata
+        payload = asdict(intent) if intent else None
+        if manual:
+            self.store.automation.save_reclassification(item_id, result, payload, metadata)
             return result
+        self._processed += 1
+        self._last_intent = intent
+        status = result["status"]
+        reason = str(result.get("reason") or result.get("error") or "")
+        if status == "success":
+            self._traded += 1
+        self._last_error = reason if status in {"error", "unknown", "review"} else None
+        if status in {"error", "unknown"} or "需人工核对持仓" in reason:
+            self.store.automation.alert(self.env, f"message:{item_id}", f"#{mid} {reason}")
+        self.store.automation.finish(item_id, result, payload, metadata=metadata)
+        # Keep the legacy decision view for existing dashboards. The inbox is
+        # authoritative for revision history, processing state and expiry.
+        self.store.claim_agent_message(self.env, chat, mid)
+        decision_status = "review" if legacy and status == "expired" else status
+        self.store.finish_agent_message(self.env, chat, mid, decision_status, payload, result, llm_metadata=metadata)
+        self.store.save_channel_trade_record(
+            self.env, message, payload or {},
+            recognition_status="error" if intent is None else "review" if intent.requires_review else "identified",
+            execution_status="not_submitted" if status in {"ignored", "identified", "expired"} else status,
+            reason=reason)
+        self.store.record_trade_log(self.env, "agent_decision", intent.contract if intent else "",
+            {"chat_id": chat, "message_id": mid, "intent": payload}, status=status, message=reason)
+        return result

@@ -52,8 +52,12 @@ class Settings:
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
-    llm_timeout_seconds: int = 120
+    llm_timeout_seconds: int = 30
+    llm_total_budget_seconds: int = 90
     llm_proxy: str = ""
+    llm_fallback_base_url: str = ""
+    llm_fallback_api_key: str = ""
+    llm_fallback_model: str = ""
     auto_trade_enabled: bool = False
     auto_trade_real_enabled: bool = False
     auto_trade_size: float = 0.0
@@ -116,8 +120,12 @@ class Settings:
             llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
             llm_model=os.getenv("LLM_MODEL", "").strip(),
             trading_proxy=os.getenv("TRADING_PROXY", "").strip(),
-            llm_timeout_seconds=_optional_int("LLM_TIMEOUT_SECONDS", 120),
+            llm_timeout_seconds=_optional_int("LLM_TIMEOUT_SECONDS", 30),
+            llm_total_budget_seconds=_optional_int("LLM_TOTAL_BUDGET_SECONDS", 90),
             llm_proxy=os.getenv("LLM_PROXY", "").strip(),
+            llm_fallback_base_url=os.getenv("LLM_FALLBACK_BASE_URL", "").strip().rstrip("/"),
+            llm_fallback_api_key=os.getenv("LLM_FALLBACK_API_KEY", "").strip(),
+            llm_fallback_model=os.getenv("LLM_FALLBACK_MODEL", "").strip(),
             auto_trade_enabled=_bool("AUTO_TRADE_ENABLED", False),
             auto_trade_real_enabled=_bool("AUTO_TRADE_REAL_ENABLED", False),
             auto_trade_size=_optional_float("AUTO_TRADE_SIZE", 0.0),
@@ -202,8 +210,13 @@ class Settings:
             raise ValueError("GATE_DEMO_BASE_URL must use Gate TestNet")
         if self.gate_real_base_url != "https://api.gateio.ws/api/v4":
             raise ValueError("GATE_REAL_BASE_URL must use Gate production")
-        if not 10 <= self.llm_timeout_seconds <= 600:
-            raise ValueError("LLM_TIMEOUT_SECONDS must be between 10 and 600")
+        if not 1 <= self.llm_timeout_seconds <= 600:
+            raise ValueError("LLM_TIMEOUT_SECONDS must be between 1 and 600")
+        if not 1 <= self.llm_total_budget_seconds <= 90:
+            raise ValueError("LLM_TOTAL_BUDGET_SECONDS must be between 1 and 90")
+        fallback = (self.llm_fallback_base_url, self.llm_fallback_api_key, self.llm_fallback_model)
+        if any(fallback) and not all(fallback):
+            raise ValueError("LLM_FALLBACK_BASE_URL, LLM_FALLBACK_API_KEY and LLM_FALLBACK_MODEL must be configured together")
         if self.llm_proxy:
             scheme = urlparse(self.llm_proxy).scheme.lower()
             if scheme not in {"http", "https", "socks5", "socks4"}:
@@ -247,10 +260,6 @@ class Settings:
                 raise ValueError("Real-environment auto trading requires AUTO_TRADE_REAL_ENABLED=true")
             if not self.trading_enabled:
                 raise ValueError("AUTO_TRADE_ENABLED=true requires TRADING_ENABLED=true")
-            if not self.llm_configured:
-                raise ValueError(
-                    "AUTO_TRADE_ENABLED=true requires LLM_BASE_URL, LLM_API_KEY and LLM_MODEL"
-                )
             if self.auto_trade_size_mode == "fixed" and self.auto_trade_size <= 0:
                 raise ValueError("AUTO_TRADE_SIZE must be greater than 0 in fixed mode")
             if self.auto_trade_tp_pct < 0 or self.auto_trade_sl_pct < 0:

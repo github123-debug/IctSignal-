@@ -134,7 +134,7 @@ def record_channel_signal(store: Any, env: str, message: dict, *, historical: bo
         return False
     issues = preview.get('preview_issues') or []
     status = 'historical_preview' if historical else 'review' if issues else 'pending_model'
-    reason = '启动时历史消息仅生成模板预览，未调用 Agent 或回放交易'
+    reason = '历史消息仅生成模板预览，未调用 Agent 或回放交易'
     if not historical:
         reason = '模板价格关系需人工核对' if issues else '模板预览，尚未经 Agent 确认；未提交交易所'
     if issues:
