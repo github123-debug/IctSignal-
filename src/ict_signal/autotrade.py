@@ -156,7 +156,8 @@ class MessageTrader:
                     previous = targets.setdefault(alias, row)
                     if previous.get("fingerprint") != row.get("fingerprint"):
                         ambiguous.add(alias)
-        if reply_id >= message_id or reply_id in ambiguous:
+        if reply_id <= 0 or reply_id >= message_id or reply_id in ambiguous:
+            context["reply_ambiguous"] = True
             context["reply_context_complete"] = False
             return
         target = targets.get(reply_id)
@@ -167,6 +168,7 @@ class MessageTrader:
             parent_text = str(original.get("text") or "")
             chain_text.append(parent_text)
             if original["message_id"] in ambiguous:
+                context["reply_ambiguous"] = True
                 context["reply_context_complete"] = False
                 return
             target = target or targets.get(int(original["message_id"]))
@@ -179,6 +181,7 @@ class MessageTrader:
             if not parent:
                 break
             if parent >= original["message_id"]:
+                context["reply_ambiguous"] = True
                 break
             parent_message = self.store.tg_message(chat_id, int(parent))
             original = dict(parent_message) if parent_message else None
@@ -214,6 +217,7 @@ class MessageTrader:
             current_code = self._signal_code(message_text)
             target_code = target.get("signal_code") or self._signal_code(str(target.get("source_text") or ""))
             if current_code and current_code != target_code and not explicit_reentry(message_text):
+                context["original_signal"] = original
                 context["reply_context_complete"] = False
                 return
             refresh = getattr(getattr(self, "executor", None), "refresh_reply_target", None)
@@ -280,7 +284,7 @@ class MessageTrader:
         return context
 
     @staticmethod
-    def _validate_intent(intent: TradeIntent, context: dict, message: dict) -> TradeIntent:
+    def _validate_intent(intent: TradeIntent, context: dict, message: dict, *, from_rule: bool = False) -> TradeIntent:
         issues = []
         if message.get("edited_ts") and intent.action in {"open", "reopen", "add"}:
             issues.append("编辑消息禁止开仓或加仓")
@@ -298,8 +302,11 @@ class MessageTrader:
                        if intent.target_fingerprint and row.get("fingerprint") == intent.target_fingerprint]
             if len(matches) != 1 or matches[0].get("contract") != intent.contract:
                 issues.append("无法定位唯一目标或合约不符")
-        if context.get("reply_to_message_id") and intent.is_trading:
-            if (not context.get("reply_context_complete")
+        if context.get("reply_to_message_id") and intent.is_trading and intent.action != "review":
+            if intent.action == "open":
+                if not from_rule or intent.target_fingerprint or intent.reply_target_fingerprint:
+                    issues.append("回复开仓需由本地规则确认独立的新信号")
+            elif (not context.get("reply_context_complete")
                     or intent.target_fingerprint != context.get("reply_target_fingerprint")):
                 issues.append("回复链或目标持仓不完整")
         if issues:
@@ -386,6 +393,7 @@ class MessageTrader:
                 # Explicit legacy callbacks retain their configured model for
                 # entries and compound notices. Dashboard admission never uses it.
                 if (legacy and self.llm and intent and intent.action in {"open", "early_reduce"}
+                        and not (intent.action == "open" and message.get("reply_to_message_id"))
                         and (not message.get("reply_to_message_id") or context.get("reply_context_complete"))):
                     intent = None
                 if intent is None and message.get("reply_to_message_id") and not context.get("reply_context_complete"):
@@ -404,7 +412,7 @@ class MessageTrader:
                     else:
                         async with asyncio.timeout(budget):
                             intent = await self.llm.classify(text, context=context)
-                intent = self._validate_intent(intent, context, message)
+                intent = self._validate_intent(intent, context, message, from_rule=not model_called)
                 result = await self._decide(message, intent, manual=manual)
         except Exception as exc:
             reason = str(exc) if isinstance(exc, LLMError) else type(exc).__name__

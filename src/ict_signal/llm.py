@@ -384,7 +384,7 @@ class LLMClient:
         allowed = _targets(context)
         issues: list[str] = []
         if context and context.get("reply_to_message_id") and action == "open":
-            issues.append("A reply cannot reopen the original signal")
+            issues.append("未确认独立的新信号编号，不能通过回复重复开仓")
         reentry_confirmed = action == "reopen" and explicit_reentry(raw)
         if action == "reopen" and not reentry_confirmed:
             issues.append("Re-entry requires an explicit affirmative instruction in the current message")

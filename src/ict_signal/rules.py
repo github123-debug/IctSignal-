@@ -7,7 +7,7 @@ from dataclasses import replace
 from typing import Any
 
 from .llm import LLMClient, LLMError
-from .trade_records import signal_preview_issues
+from .trade_records import explicit_reentry, signal_preview_issues
 from .trading import TradeIntent
 
 _NUMBER = r"\d+(?:\.\d+)?"
@@ -16,6 +16,8 @@ _ENTRY = re.compile(r"(?:入场(?:位|价格)?|入場(?:位|價格)?|进场(?:�
 _STOP = re.compile(rf"(?:止损(?:位|价)?|止損(?:位|價)?|stop\s*loss|\bsl\b)\s*[:：]?\s*({_NUMBER})", re.I)
 _TARGETS = re.compile(r"(?:目标(?:位|价)?|目標(?:位|價)?|止盈(?:位|价)?|take\s*profit)\s*[:：]?\s*([^\n]+)", re.I)
 _SYMBOL = re.compile(r"#\s*([A-Za-z][A-Za-z0-9_]{1,23})|(?:交易币种|交易幣種)\s*[:：]\s*([A-Za-z0-9_]+)")
+_SIGNAL_CODE = re.compile(r"(?<![A-Za-z0-9])(\d{4}-\d{2})(?!\d)")
+_SIGNAL_HEADER = re.compile(r"(?:⭐️?|编号[:：]?|編號[:：]?)\s*(\d{4}-\d{2})\s*(?=#|交易币种|交易幣種)")
 _CLOSE_ALL = re.compile(r"全部\s*(?:出局|平仓|平倉|平掉|离场|離場|离开|退出|止盈|止损)|全仓\s*(?:平仓|平掉|出局)|全平|清仓|清倉|彻底离场|全部出場", re.I)
 _REDUCE = re.compile(r"先吃|减仓|減倉|减持|减掉|平掉一部分|部分平仓|适当.{0,3}止盈", re.I)
 _EARLY_REDUCE = re.compile(r"(?:未到|还没到|還沒到|尚未到).{0,12}tp\s*1.{0,40}(?:提前.{0,8}(?:提醒|减仓)|减仓.{0,15}(?:保护|止损))", re.I)
@@ -63,7 +65,7 @@ def _target(text: str, context: dict[str, Any]) -> dict:
         # A reply with an unresolved chain cannot select a different position.
         matched = []
     else:
-        code = re.search(r"(?<![A-Za-z0-9])(\d{4}-\d{2})(?!\d)", text)
+        code = _SIGNAL_CODE.search(text)
         if code:
             matched = [row for row in rows if row.get("signal_code") == code[1]
                        or code[1] in str(row.get("source_text") or "")]
@@ -74,6 +76,27 @@ def _target(text: str, context: dict[str, Any]) -> dict:
                 if base and re.search(rf"(?<![A-Za-z0-9]){re.escape(base)}(?:_?USDT)?(?![A-Za-z0-9])", text, re.I):
                     matched.append(row)
     return matched[0] if len(matched) == 1 else {}
+
+
+def _new_numbered_reply(text: str, context: dict[str, Any]) -> bool:
+    """Only a complete local opening with its own, distinct header can stand alone."""
+    header = _SIGNAL_HEADER.match(text)
+    if not header or context.get("reply_ambiguous") or explicit_reentry(text):
+        return False
+    code = header[1]
+    if _SIGNAL_CODE.findall(text) != [code] or _CLOSE_ALL.search(text) or _TP.search(text):
+        return False
+    # A discretionary note such as “盈利自行减仓” is common on new cards.
+    if _REDUCE.search(re.sub(r"自行(?:减仓|減倉)", "", text)) or re.search(
+            r"加仓|加倉|补仓|補倉|撤单|撤單|跟进|跟進|更新|修改|调整|調整|重发|重發|引用", text):
+        return False
+    for row in context.get("managed_trades", []):
+        if row.get("signal_code") == code or code in str(row.get("source_text") or ""):
+            return False
+    for row in (context.get("reply"), context.get("original_signal"), *context.get("history", [])):
+        if row and code in str(row.get("text") or ""):
+            return False
+    return True
 
 
 def _opening(text: str, context: dict[str, Any]) -> TradeIntent | None:
@@ -125,6 +148,9 @@ def _opening(text: str, context: dict[str, Any]) -> TradeIntent | None:
         data.update(action="review", requires_review=True, reason="杠杆格式不明确")
     if len(_SYMBOL.findall(text)) > 1 or len(_ENTRY.findall(text)) > 1 or len(_STOP.findall(text)) > 1:
         data.update(action="review", requires_review=True, reason="开仓模板含多个合约、入场或止损")
+    if data["action"] == "open" and context.get("reply_to_message_id") and _new_numbered_reply(text, context):
+        # Do not bind an independent signal to the referenced trade.
+        return _validated(data, text, None)
     return _validated(data, text, context)
 
 

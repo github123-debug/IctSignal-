@@ -83,6 +83,22 @@ def test_reply_template_cannot_become_new_opening():
     assert classify_rule(SIGNAL, CONTEXT).action == "review"
 
 
+def test_distinct_numbered_card_does_not_inherit_a_resolved_trade():
+    intent = classify_rule(SIGNAL.replace("1216-01", "1216-02"), CONTEXT)
+    assert intent.action == "open" and not intent.requires_review
+    assert intent.target_fingerprint is intent.reply_target_fingerprint is None
+
+
+@pytest.mark.parametrize("text", [
+    SIGNAL.split("\n", 1)[1], SIGNAL + "\n跟进 1215-02", SIGNAL + "\n全部平仓",
+    SIGNAL + "\n现在减仓", SIGNAL + "\n止损调整", SIGNAL + "\n可重新进场",
+    SIGNAL.replace("110", "99"), "引用原文\n" + SIGNAL, "> " + SIGNAL,
+])
+def test_unresolved_reply_cannot_open_from_ambiguous_or_invalid_card(text):
+    intent = classify_rule(text, {"reply_to_message_id": 2437, "reply_context_complete": False})
+    assert intent.action in {"review", "ignore"}
+
+
 def test_quoted_signal_does_not_open_without_current_instruction():
     assert classify_rule("> " + SIGNAL).action == "ignore"
     assert classify_rule("> tp1了\n继续持有", CONTEXT).action == "ignore"

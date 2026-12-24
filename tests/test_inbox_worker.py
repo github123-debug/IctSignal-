@@ -14,6 +14,8 @@ from ict_signal.trading import GateFuturesClient, TradeIntent
 
 
 SIGNAL = "# ZEC 空单\n入场位：100\n止损位：110\n目标位：80/70"
+HYPE = ("⭐️1224-01\n# HYPE   多📈\n📍入场位:  68.2-67.2\n❌ 止损位: 65\n"
+        "🎯目标位: 72、77\n⚙️杠杆+仓位：50X+3%\n（短线盈利自行减仓或推保护）")
 
 
 def post(mid, text, age=0, **kwargs):
@@ -37,6 +39,62 @@ async def wait_until(predicate):
     async with asyncio.timeout(3):
         while not predicate():
             await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent", [None, "频道公告", "⭐1223-01\n" + SIGNAL])
+async def test_new_numbered_reply_uses_its_own_message_and_prices(tmp_path, parent):
+    with SignalStore(tmp_path / "queue.db") as store:
+        trader = trader_for(store, AsyncMock())
+        if parent:
+            store.insert_tg_message(post(2437, parent))
+        message = post(2468, HYPE, reply_to_message_id=2437)
+        assert (await trader.handle(message))["status"] == "success"
+        fingerprint, intent = trader.executor.execute.await_args.args
+        assert fingerprint == "tg:10:2468"
+        assert (intent.action, intent.contract, intent.direction) == ("open", "HYPE_USDT", "long")
+        assert (intent.entry_min, intent.entry_max, intent.price) == (67.2, 68.2, 67.7)
+        assert (intent.sl, intent.take_profits, intent.leverage, intent.position_pct) == (65, (72, 77), 50, 3)
+        assert intent.target_fingerprint is intent.reply_target_fingerprint is intent.target_message_id is None
+        trader.llm.classify.assert_not_awaited()
+        assert (await trader.handle(message))["status"] == "duplicate"
+        trader.executor.execute.assert_awaited_once()
+        record, = store.automation.records_page("demo", 1, 5)["items"]
+        assert record["reply_to_message_id"] == 2437 and record["recognition_source"] == "rule"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["same_parent", "same_ancestor", "same_trade", "edited", "invalid_reply"])
+async def test_reply_card_cannot_replay_an_old_or_edited_signal(tmp_path, case):
+    with SignalStore(tmp_path / "queue.db") as store:
+        trader = trader_for(store)
+        message = post(2468, HYPE, reply_to_message_id=2437)
+        if case == "same_parent":
+            store.insert_tg_message(post(2437, HYPE))
+        elif case == "same_ancestor":
+            store.insert_tg_message(post(2437, "更新", reply_to_message_id=2000))
+            store.insert_tg_message(post(2000, HYPE))
+        elif case == "same_trade":
+            trader.executor.context.return_value["managed_trades"][0].update(signal_code="1224-01", status="missed")
+        elif case == "edited":
+            message["edited_ts"] = message["sent_ts"]
+        else:
+            message["reply_to_message_id"] = 2468
+        assert (await trader.handle(message))["status"] == "review"
+        trader.executor.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_model_cannot_turn_a_resolved_followup_into_an_opening(tmp_path):
+    with SignalStore(tmp_path / "queue.db") as store:
+        model = AsyncMock(spec=["classify"])
+        model.last_usage = {}
+        model.classify = AsyncMock(return_value=TradeIntent(
+            True, "open", "ZEC_USDT", "short", price=100, sl=110, confidence=1, target_fingerprint="tg:10:1"))
+        trader = trader_for(store, model)
+        assert (await trader.handle(post(2, "保护位调整", reply_to_message_id=1)))["status"] == "review"
+        model.classify.assert_awaited_once()
+        trader.executor.execute.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -93,10 +151,11 @@ async def test_stale_including_recent_edit_never_touches_executor(tmp_path, text
 
 
 @pytest.mark.asyncio
-async def test_manual_classification_preserves_audit_without_executor_calls(tmp_path):
+@pytest.mark.parametrize("text,reply_id", [(SIGNAL, None), (HYPE, 1)])
+async def test_manual_classification_preserves_audit_without_executor_calls(tmp_path, text, reply_id):
     with SignalStore(tmp_path / "queue.db") as store:
         trader = trader_for(store)
-        await trader.handle(post(3, SIGNAL))
+        await trader.handle(post(3, text, reply_to_message_id=reply_id))
         trader.executor.execute.assert_awaited_once()
         trader.executor.reset_mock()
         item = store.automation.revisions("demo", 10, 3)[0]
